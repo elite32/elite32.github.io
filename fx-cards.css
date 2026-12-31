@@ -218,7 +218,7 @@
   .fx-hero .pcard-who > :nth-child(1) { animation-delay: .1s; }
   .fx-hero .pcard-who > :nth-child(2) { animation-delay: .15s; }
   .fx-hero .pcard-who > :nth-child(3) { animation-delay: .2s; }
-  .fx-card > .pcard-chips, .fx-card > .pcard-sec, .fx-card > .pcard-teambtn {
+  .fx-card > .pcard-chips, .fx-card > .pcard-sec, .fx-card > .pcard-compare, .fx-card > .pcard-teambtn {
     animation: fx-rise .34s cubic-bezier(.16, 1, .3, 1) .3s backwards;
   }
   .fx-card > :nth-child(3) { animation-delay: .16s; }

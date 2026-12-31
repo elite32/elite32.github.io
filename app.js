@@ -171,6 +171,43 @@ function sectionHead(title, sub) {
   return head;
 }
 
+/* Draws part of a page again and stays put: emptying it lets the browser clamp the scroll.
+   What was tapped isn't in that part, so the keyboard keeps its place too, which a whole
+   render() would lose. */
+function redrawInPlace(draw) {
+  const y = window.scrollY;
+  draw();
+  window.scrollTo(0, y);
+}
+
+/* A row of pills to pick one of, [[key, label], …]: a tab's two views (Standings, Teams) and
+   the logs' type filter. The picked one is marked in place (aria-pressed too), so it holds
+   whether onPick redraws the page or only a list. */
+function pillRow(options, current, onPick, cls) {
+  const row = el("div", "week-pills" + (cls ? " " + cls : ""));
+  for (const [key, label] of options) {
+    const on = current === key;
+    const pill = el("button", "week-pill" + (on ? " active" : ""), label);
+    pill.type = "button";
+    pill.setAttribute("aria-pressed", String(on));
+    pill.addEventListener("click", () => {
+      for (const b of row.children) {
+        b.classList.toggle("active", b === pill);
+        b.setAttribute("aria-pressed", String(b === pill));
+      }
+      onPick(key);
+    });
+    row.appendChild(pill);
+  }
+  return row;
+}
+
+/* A name the way it's searched for: letters and digits only, so "aj brown" finds A.J. Brown
+   and an iPhone's curly apostrophe finds Ja'Marr. */
+function nameKey(text) {
+  return String(text).normalize("NFD").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+}
+
 function timeAgo(iso) {
   const mins = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
   if (mins < 60) return `${mins}m`;
@@ -227,6 +264,20 @@ function dealText(p) {
   const perYear = fmtMoney(dealPerYear(p));
   if (!years) return `${total} total`;
   return `${years} yr${years === 1 ? "" : "s"}, ${total}` + (perYear ? ` (${perYear}/yr)` : "");
+}
+
+// What cutting him does to the cap: "frees $1.2M this year · $13.2M dead money in all".
+// EA's two figures cover different spans (madden_types.ts): savings is this season's cap
+// only, penalty is all the dead money over the rest of the deal. They read as one season's
+// trade-off until 2026-12-30 ("$13.2M dead cap · frees $1.2M"). "in all" is said when the
+// dead money is more than the cut leaves on this season's cap, which some last-year deals
+// do too; EA rounds each figure to $10K, so they can be $20K apart and still agree.
+function cutText(p) {
+  const parts = [];
+  const later = p.capHit != null && p.savings != null ? p.penalty - (p.capHit - p.savings) > 20000 : p.yrsLeft > 1;
+  if (p.savings != null) parts.push(p.savings < 0 ? `costs ${fmtMoney(-p.savings)} of cap this year` : `frees ${fmtMoney(p.savings) || "$0"} this year`);
+  if (p.penalty != null) parts.push(p.penalty > 0 ? `${fmtMoney(p.penalty)} dead money${later ? " in all" : ""}` : "no dead money");
+  return parts.join(" · ");
 }
 
 /* ---------- FX: the player card's broadcast face (fx-cards.css) ----------
@@ -473,7 +524,7 @@ function openPlayerCard(id) {
     else if (p.yrsLeft != null) sec.appendChild(row("Term", `${p.yrsLeft} yr(s) left`));
     if (fmtMoney(p.capHit)) sec.appendChild(row("Cap hit", fmtMoney(p.capHit)));
     if (p.penalty != null || p.savings != null) {
-      sec.appendChild(row("If cut", `${fmtMoney(p.penalty) ?? "$0"} dead cap · frees ${fmtMoney(p.savings) ?? "$0"}`));
+      sec.appendChild(row("If cut", cutText(p)));
     }
     card.appendChild(sec);
   }
@@ -543,7 +594,14 @@ function openPlayerCard(id) {
     sec.appendChild(tog);
     card.appendChild(sec);
   }
+  const careerSec = el("div");
+  card.appendChild(careerSec);
+  fillCareer(careerSec, id, teamId);
 
+  const compare = el("button", "trade-cta trade-cta-secondary pcard-compare", "Compare with another player");
+  compare.type = "button";
+  compare.addEventListener("click", () => { close({ instant: true }); openCompare({ kind: "player", a: id, b: null }); });
+  card.appendChild(compare);
   if (t) {
     const btn = el("button", "trade-cta pcard-teambtn", `View ${t.nick} team page →`);
     btn.type = "button";
@@ -1015,7 +1073,7 @@ function renderGame(view, scheduleId) {
   const fx = fxGameIntro(scheduleId);
   const back = el("button", "team-back", "← Back");
   back.type = "button";
-  back.addEventListener("click", () => closeGame(false));
+  back.addEventListener("click", closePage);
   view.appendChild(back);
 
   const g = ((DATA.week && DATA.week.games) || []).find((x) => x.scheduleId === scheduleId);
@@ -1487,7 +1545,487 @@ function renderHome(view) {
   view.appendChild(page);
 }
 
+/* ---------- Playoff what-if (the Standings tab's second view) ----------
+   The member picks who wins the games left, and the seeds, who's in and who's out, and the
+   first round follow. Everything is worked out here from site.json's seasonGames (every
+   regular-season game and its result) and the standings.
+
+   With no picks it IS Madden's own seeding, off the standings. With picks, two level teams
+   are split the way Madden's standings split them, which is not the NFL's published way:
+   checked against 75 days of a league's standings (2026-12-30), Madden used the one list
+   below for every pair with a record to themselves, wild card or not, 197 of 197 from
+   Week 10 on, where the NFL's own lists miss about a third. What Madden does with three or
+   more level teams wasn't found. There it's the NFL's procedure, a best guess, and Madden's
+   order stands for as long as a pick changes nothing between the same level teams.
+
+   A guess is marked as one wherever it shows. Played forward over those same standings, from
+   one week to the next with every game picked right, the seven were wrong for 117 of 204
+   conferences from Week 13 on, and every team wrongly in or out was one marked as a guess. */
+
+const PLAYOFF_TEAMS = 7; // seeds per conference
+const SEASON_WEEKS = 18; // Madden's regular season
+const WHATIF_KEY = "whatif-picks";
+const whatIf = { on: false, week: null, picks: null }; // picks: { "<week>-<away>-<home>": 1 away wins, 2 home wins }
+
+function winShare(t) {
+  const n = t.w + t.l + t.t;
+  return n ? (t.w + t.t / 2) / n : 0;
+}
+
+const rowShare = (r) => winShare({ w: r.wins, l: r.losses, t: r.ties || 0 }); // the same off a site.json standings row
+
+/* The season as the what-if reads it, or null when there's nothing to pick: an older
+   site.json, no regular season on, every game played, or data that doesn't add up. */
+function whatIfSeason() {
+  const data = DATA && DATA.seasonGames;
+  const week = DATA && DATA.week && DATA.week.week;
+  if (!data || !Array.isArray(data.games) || !Array.isArray(DATA.standings) || typeof week !== "number") return null;
+  const rows = DATA.standings.filter((r) => r && r.conference && r.division && teamIndex.has(r.teamId));
+  if (!rows.length) return null;
+  const known = new Set(rows.map((r) => r.teamId));
+  const games = [];
+  for (const g of data.games) {
+    if (!Array.isArray(g)) continue;
+    const away = (DATA.teams || [])[g[1]], home = (DATA.teams || [])[g[2]];
+    if (typeof g[0] !== "number" || !away || !home || !known.has(away.teamId) || !known.has(home.teamId)) continue;
+    games.push({ week: g[0], away: away.teamId, home: home.teamId, result: [1, 2, 3].includes(g[3]) ? g[3] : 0, key: `${g[0]}-${away.teamId}-${home.teamId}` });
+  }
+  // A past week's game EA never got a result for isn't left to play, so it isn't offered.
+  const open = games.filter((g) => !g.result && g.week >= week);
+  return open.length ? { season: data.season, rows, games, open } : null;
+}
+
+/* Every team's record and results, the picks played out on top of the standings' own
+   records (EA's, so a result missing from the schedule never changes a record). */
+function playoffTable(season, picks) {
+  const table = new Map();
+  for (const r of season.rows) table.set(r.teamId, { id: r.teamId, conf: r.conference, div: `${r.conference}|${r.division}`, w: r.wins, l: r.losses, t: r.ties || 0, seed: r.seed, games: [] });
+  for (const g of season.games) {
+    const result = g.result || picks[g.key] || 0;
+    if (!result) continue;
+    const away = table.get(g.away), home = table.get(g.home);
+    const won = result === 1 ? 1 : result === 2 ? 0 : 0.5;
+    away.games.push({ opp: home, won });
+    home.games.push({ opp: away, won: 1 - won });
+    if (g.result) continue;
+    (won ? away : home).w++;
+    (won ? home : away).l++;
+  }
+  return table;
+}
+
+/* What splits level teams, in order, the most wanted. Wins are counted, not a win rate,
+   and a tied game counts half. */
+const winsWhere = (t, which) => t.games.reduce((n, g) => n + (which(g.opp) ? g.won : 0), 0);
+const winsOf = (t) => t.w + t.t / 2;
+const TIEBREAKS = [
+  (t, level) => winsWhere(t, (opp) => level.includes(opp)), // head to head
+  (t) => winsWhere(t, (opp) => opp.div === t.div),
+  (t, level) => winsWhere(t, (opp) => level.every((x) => x.games.some((g) => g.opp === opp))), // opponents they've all played
+  (t) => winsWhere(t, (opp) => opp.conf === t.conf),
+  (t) => t.games.reduce((n, g) => n + (g.won === 1 ? winsOf(g.opp) : 0), 0), // the teams it beat
+  (t) => t.games.reduce((n, g) => n + winsOf(g.opp), 0), // every team it played
+];
+/* Three or more level teams from different divisions, the NFL's way: head to head only counts
+   for a team that beat all the others or lost to all of them, then conference wins, wins
+   against opponents they've all played (four games of those at least), and the last two. */
+const WILD_TIEBREAKS = [
+  (t, level) => {
+    const met = level.filter((x) => x !== t).map((x) => t.games.filter((g) => g.opp === x));
+    const all = (won) => met.every((games) => games.length && games.every((g) => g.won === won));
+    return all(1) ? 1 : all(0) ? -1 : 0;
+  },
+  TIEBREAKS[3],
+  (t, level) => {
+    const shared = (x) => x.games.filter((g) => level.every((y) => y.games.some((h) => h.opp === g.opp))).length;
+    return level.every((x) => shared(x) >= 4) ? TIEBREAKS[2](t, level) : 0;
+  },
+  TIEBREAKS[4],
+  TIEBREAKS[5],
+];
+/* The best of several level teams: the first step that puts any of them ahead leaves only
+   those, and what's left starts again from the top. Of three or more, only the best of each
+   division is in it. Level on all of it, today's seed. */
+function bestOfLevel(level) {
+  if (level.length === 1) return level[0];
+  const divisions = [...new Set(level.map((t) => t.div))];
+  const wild = level.length > 2 && divisions.length > 1;
+  if (wild && divisions.length < level.length) return bestOfLevel(divisions.map((d) => bestOfLevel(level.filter((t) => t.div === d))));
+  for (const step of wild ? WILD_TIEBREAKS : TIEBREAKS) {
+    const scores = level.map((t) => step(t, level));
+    const top = Math.max(...scores);
+    const ahead = level.filter((_, i) => scores[i] > top - 1e-9);
+    if (ahead.length < level.length) return bestOfLevel(ahead);
+  }
+  return [...level].sort((a, b) => (a.seed || 99) - (b.seed || 99) || a.id - b.id)[0];
+}
+function orderLevel(level) {
+  const out = [];
+  let left = level;
+  while (left.length) {
+    const best = bestOfLevel(left);
+    out.push(best);
+    left = left.filter((t) => t !== best);
+  }
+  return out;
+}
+const levelKey = (level) => level.map((t) => t.id).sort((a, b) => a - b).join();
+
+/* Best first by record, each set of level teams put in order by `split`. */
+function orderTeams(teams, split) {
+  const byShare = new Map();
+  for (const t of teams) {
+    const share = winShare(t).toFixed(6);
+    if (!byShare.has(share)) byShare.set(share, []);
+    byShare.get(share).push(t);
+  }
+  return [...byShare.keys()].sort((a, b) => b - a).flatMap((k) => (byShare.get(k).length > 1 ? split(byShare.get(k)) : byShare.get(k)));
+}
+/* A conference, 1 to last: the division winners take the top seeds, then everyone else. */
+function orderConference(teams, split) {
+  const divisions = new Map();
+  for (const t of teams) {
+    if (!divisions.has(t.div)) divisions.set(t.div, []);
+    divisions.get(t.div).push(t);
+  }
+  const winners = [...divisions.values()].map((d) => orderTeams(d, split)[0]);
+  return [...orderTeams(winners, split), ...orderTeams(teams.filter((t) => !winners.includes(t)), split)];
+}
+/* Madden's own seeds, when a conference has a whole set of them (1 to its last team). */
+function seedsWhole(teams) {
+  return new Set(teams.map((t) => t.seed)).size === teams.length && teams.every((t) => t.seed >= 1 && t.seed <= teams.length);
+}
+
+/* Every conference's order under these picks: [{ conf, order: [team, ...], fromMadden, guess }],
+   the teams as playoffTable has them. `guess` holds the ids of the teams whose place is one:
+   three or more in the conference have that record, and Madden's own order doesn't settle
+   them. */
+function playoffSeeds(season, picks) {
+  const now = playoffTable(season, {}), then = playoffTable(season, picks);
+  const picked = season.open.some((g) => picks[g.key]);
+  const confs = [...new Set(season.rows.map((r) => r.conference))].sort();
+  return confs.map((conf) => {
+    const of = (table) => [...table.values()].filter((t) => t.conf === conf);
+    const fromMadden = seedsWhole(of(now));
+    const bySeed = (teams) => [...teams].sort((a, b) => a.seed - b.seed);
+    if (fromMadden && !picked) return { conf, order: bySeed(of(then)), fromMadden, guess: new Set() };
+    // Every team in the conference with the record these level teams have, themselves included.
+    const sharing = (table, level) => of(table).filter((t) => Math.abs(winShare(t) - winShare(level[0])) < 1e-9);
+    // The sets of teams level today, and how the list orders each. The same teams level in
+    // the same order under the picks, and nobody else on or off their record: nothing between
+    // them changed, so Madden's order stands.
+    const today = new Map();
+    const setKey = (table, level) => `${levelKey(level)}|${levelKey(sharing(table, level))}`;
+    if (fromMadden) {
+      orderConference(of(now), (level) => {
+        const order = orderLevel(level);
+        today.set(setKey(now, level), order.map((t) => t.id).join());
+        return bySeed(order);
+      });
+    }
+    const guess = new Set();
+    const split = (level) => {
+      const order = orderLevel(level);
+      if (today.get(setKey(then, level)) === order.map((t) => t.id).join()) return bySeed(order);
+      if (sharing(then, level).length > 2) for (const t of level) guess.add(t.id);
+      return order;
+    };
+    return { conf, order: orderConference(of(then), split), fromMadden, guess };
+  });
+}
+
+/* The picks kept on this device, only the ones still open: a game played, or a new season,
+   drops its pick. */
+function loadWhatIfPicks(season) {
+  if (whatIf.picks === null) {
+    whatIf.picks = {};
+    try {
+      const held = JSON.parse(localStorage.getItem(WHATIF_KEY) || "null");
+      if (held && held.season === season.season && held.picks && typeof held.picks === "object") whatIf.picks = held.picks;
+    } catch {}
+  }
+  const picks = {};
+  for (const g of season.open) if (whatIf.picks[g.key] === 1 || whatIf.picks[g.key] === 2) picks[g.key] = whatIf.picks[g.key];
+  whatIf.picks = picks;
+  return picks;
+}
+function saveWhatIfPicks(season) {
+  try {
+    if (Object.keys(whatIf.picks).length) localStorage.setItem(WHATIF_KEY, JSON.stringify({ season: season.season, picks: whatIf.picks }));
+    else localStorage.removeItem(WHATIF_KEY);
+  } catch {}
+}
+/* Every game not picked yet goes to the better record today, the home team when level. */
+function pickFavorites(season, picks) {
+  const now = playoffTable(season, {});
+  const out = { ...picks };
+  for (const g of season.open) if (!out[g.key]) out[g.key] = winShare(now.get(g.away)) > winShare(now.get(g.home)) + 1e-9 ? 1 : 2;
+  return out;
+}
+
+const recordText = (t) => (t.t ? `${t.w}-${t.l}-${t.t}` : `${t.w}-${t.l}`);
+
+function renderWhatIf(view, season) {
+  loadWhatIfPicks(season);
+  const today = playoffSeeds(season, {});
+  const table = playoffTable(season, {});
+  const weeks = [...new Set(season.open.map((g) => g.week))].sort((a, b) => a - b);
+  if (!weeks.includes(whatIf.week)) whatIf.week = weeks[0];
+
+  view.appendChild(el("div", "wi-intro", "Tap who you think wins each game left. The playoff seeds change as you pick."));
+  if (whatIfGaps(season)) view.appendChild(el("div", "game-notice", "Some games are missing here, so these seeds can be off."));
+
+  const page = el("div", "wi-page");
+  const left = el("div", "wi-picks");
+  const right = el("div", "wi-picture");
+
+  const bar = el("div", "wi-bar");
+  const count = el("div", "wi-count");
+  const favorites = el("button", "rule-copy", "Pick favorites");
+  favorites.type = "button";
+  const reset = el("button", "rule-copy", "Reset");
+  reset.type = "button";
+  bar.appendChild(count);
+  bar.appendChild(favorites);
+  bar.appendChild(reset);
+  left.appendChild(bar);
+
+  // One pill a week, in a row that scrolls on a phone: before Week 1 there are eighteen.
+  const pills = el("div", "week-pills log-weeks");
+  const weekPills = weeks.length < 2 ? [] : weeks.map((w) => {
+    const pill = el("button", "week-pill");
+    pill.type = "button";
+    pill.addEventListener("click", () => {
+      whatIf.week = w;
+      drawGames();
+      update();
+      showWeekPill();
+    });
+    pills.appendChild(pill);
+    return { w, pill };
+  });
+  left.appendChild(pills);
+  const showWeekPill = () => {
+    const now = weekPills.find((x) => x.w === whatIf.week);
+    if (now) pills.scrollLeft = Math.max(0, now.pill.offsetLeft - pills.clientWidth / 2 + now.pill.offsetWidth / 2);
+  };
+  const card = el("div", "card wi-games");
+  left.appendChild(card);
+  // Phones: the picture is below the games, so its seeds ride along at the foot of the screen.
+  const strip = el("button", "wi-strip");
+  strip.type = "button";
+  strip.addEventListener("click", () => { if (typeof right.scrollIntoView === "function") right.scrollIntoView({ block: "start", behavior: fxMotionOk() ? "smooth" : "auto" }); });
+  left.appendChild(strip);
+  // The whole page is a live region: redrawn after every tap, these would be read out whole.
+  right.setAttribute("aria-live", "off");
+  strip.setAttribute("aria-live", "off");
+
+  // The buttons on screen, so a tap changes them in place and keeps the keyboard's focus.
+  let sides = [];
+  const drawGames = () => {
+    sides = [];
+    card.replaceChildren();
+    for (const g of season.open.filter((x) => x.week === whatIf.week)) {
+      const row = el("div", "wi-game");
+      const side = (id, value) => {
+        const t = team(id);
+        const btn = el("button", "wi-side");
+        btn.type = "button";
+        btn.appendChild(logoImg(t.abbr, "wi-logo"));
+        btn.appendChild(el("span", "wi-nick", t.nick));
+        btn.appendChild(el("span", "wi-rec", recordText(table.get(id))));
+        btn.addEventListener("click", () => {
+          const picks = { ...whatIf.picks };
+          if (picks[g.key] === value) delete picks[g.key]; else picks[g.key] = value;
+          setPicks(picks);
+        });
+        sides.push({ btn, key: g.key, value });
+        return btn;
+      };
+      row.appendChild(side(g.away, 1));
+      row.appendChild(el("span", "wi-at", "at"));
+      row.appendChild(side(g.home, 2));
+      card.appendChild(row);
+    }
+  };
+  const update = () => {
+    const n = Object.keys(whatIf.picks).length;
+    for (const { btn, key, value } of sides) {
+      const on = whatIf.picks[key] === value;
+      btn.classList.toggle("picked", on);
+      btn.classList.toggle("passed", !on && Boolean(whatIf.picks[key]));
+      btn.setAttribute("aria-pressed", String(on));
+    }
+    count.textContent = `${n} of ${season.open.length} picked`;
+    favorites.disabled = n === season.open.length;
+    reset.disabled = n === 0;
+    for (const { w, pill } of weekPills) {
+      const done = season.open.every((g) => g.week !== w || whatIf.picks[g.key]);
+      pill.textContent = `Week ${w + 1}${done ? " ✓" : ""}`;
+      pill.classList.toggle("active", w === whatIf.week);
+      pill.setAttribute("aria-pressed", String(w === whatIf.week));
+      pill.setAttribute("aria-label", `Week ${w + 1}${done ? ", all picked" : ""}`);
+    }
+    const seeds = playoffSeeds(season, whatIf.picks);
+    drawWhatIfPicture(right, seeds, today, n > 0);
+    drawWhatIfStrip(strip, seeds, today);
+  };
+  const setPicks = (picks) => { whatIf.picks = picks; saveWhatIfPicks(season); update(); };
+  // Each switches itself off, and a button that's off drops the keyboard's focus: the other takes it.
+  favorites.addEventListener("click", () => { setPicks(pickFavorites(season, whatIf.picks)); focusQuietly(reset); });
+  reset.addEventListener("click", () => { setPicks({}); focusQuietly(favorites); });
+  drawGames();
+  update();
+
+  page.appendChild(left);
+  page.appendChild(right);
+  view.appendChild(page);
+  showWeekPill(); // measured, so once the row is on the page
+  for (const text of whatIfNotes(today)) view.appendChild(el("div", "news-disclaimer", text));
+}
+
+/* Whether games are missing from the schedule: a whole week of it, a team with fewer than the
+   rest (every team's season is the same length), or a record with results behind it that
+   aren't here. */
+function whatIfGaps(season) {
+  if (new Set(season.games.map((g) => g.week)).size < SEASON_WEEKS) return true;
+  const table = [...playoffTable(season, {}).values()];
+  const length = (t) => t.w + t.l + t.t + season.open.filter((g) => g.away === t.id || g.home === t.id).length;
+  return table.some((t) => t.games.length !== t.w + t.l + t.t || length(t) !== length(table[0]));
+}
+
+/* What the page rests on, in plain words, and what it leaves out. */
+function whatIfNotes(today) {
+  return [
+    (today.every((c) => c.fromMadden) ? "With nothing picked, these are Madden's own seeds." : "Madden's own seeds aren't in yet, so these are worked out from the records.")
+      + " Pick favorites gives each game you haven't picked to the better record, or to the home team when the records match. A tied game can't be picked.",
+    "Two teams with the same record are put in order the way Madden's standings do it: games against each other, division wins, wins against opponents they've both played, conference wins, games won by the teams they beat, then games won by every team they played. Points, touchdowns and coin tosses aren't used.",
+    "When three or more teams have the same record, Madden's exact rule isn't known. This uses the NFL's, so those spots are a best guess, and marked as one.",
+  ];
+}
+
+/* Where a team stands against today: moved into the seven, up, down, or nothing. */
+function whatIfMove(id, seed, today) {
+  const was = today.order.findIndex((t) => t.id === id) + 1;
+  if (was > PLAYOFF_TEAMS) return { cls: "in", text: "In", sr: ", in from outside" };
+  if (was === seed) return null;
+  const by = Math.abs(was - seed);
+  return was > seed ? { cls: "up", text: "▲" + by, sr: `, up ${by}` } : { cls: "down", text: "▼" + by, sr: `, down ${by}` };
+}
+
+function drawWhatIfPicture(wrap, seeds, today, picked) {
+  wrap.replaceChildren();
+  seeds.forEach((c, ci) => {
+    const base = today[ci];
+    const inside = c.order.slice(0, PLAYOFF_TEAMS);
+    const card = el("div", "card wi-conf");
+    const head = el("div", "wi-conf-name", c.conf);
+    head.appendChild(el("span", "wi-conf-sub", picked ? "with your picks" : "as it stands"));
+    card.appendChild(head);
+    const divisions = new Set(c.order.map((t) => t.div)).size;
+    inside.forEach((t, i) => {
+      if (i === 0) card.appendChild(el("div", "wi-group", "Division winners"));
+      if (i === divisions) card.appendChild(el("div", "wi-group", "Wild cards"));
+      const tm = team(t.id);
+      const row = el("button", "wi-seed row-link");
+      row.type = "button";
+      row.addEventListener("click", () => openTeam(t.id));
+      row.appendChild(el("span", "wi-num", String(i + 1)));
+      row.appendChild(logoImg(tm.abbr, "wi-logo"));
+      row.appendChild(el("span", "wi-nick", tm.nick));
+      const move = whatIfMove(t.id, i + 1, base);
+      if (move) {
+        const chip = el("span", "wi-move " + move.cls, move.text);
+        chip.setAttribute("aria-hidden", "true");
+        row.appendChild(chip);
+      }
+      if (c.guess.has(t.id)) row.appendChild(el("span", "wi-guess", "guess"));
+      row.appendChild(el("span", "wi-rec", recordText(t)));
+      if (move) row.appendChild(el("span", "tq-sr", move.sr));
+      card.appendChild(row);
+    });
+
+    // Who the picks put out, and otherwise who is next in line.
+    const names = (teams) => teams.flatMap((t, i) => [
+      ...(i ? [document.createTextNode(", ")] : []),
+      el("span", "wi-who", `${team(t.id).nick} ${recordText(t)}${c.guess.has(t.id) ? " (guess)" : ""}`), // whole: a 10-7 never breaks at its dash
+    ]);
+    const out = c.order.slice(PLAYOFF_TEAMS).filter((t) => base.order.findIndex((b) => b.id === t.id) < PLAYOFF_TEAMS);
+    const next = c.order.slice(PLAYOFF_TEAMS).filter((t) => !out.includes(t)).slice(0, 2);
+    const line = (label, content, cls) => {
+      const d = el("div", "wi-line" + (cls ? " " + cls : ""));
+      d.appendChild(el("strong", null, label));
+      for (const node of [document.createTextNode(" "), ...[].concat(content)]) d.appendChild(typeof node === "string" ? document.createTextNode(node) : node);
+      card.appendChild(d);
+    };
+    if (out.length) line("Out:", names(out), "out");
+    if (next.length) line("Next in line:", names(next));
+    if ([...inside, ...out, ...next].some((t) => c.guess.has(t.id))) {
+      line("Guess:", "three or more teams have that record, and how Madden orders them isn't known. The first round could change with them.");
+    }
+
+    if (inside.length === PLAYOFF_TEAMS) {
+      card.appendChild(el("div", "wi-group", "First round"));
+      for (let hi = 1; hi < 4; hi++) {
+        const home = inside[hi], away = inside[PLAYOFF_TEAMS - hi];
+        const row = el("div", "wi-round");
+        const side = (t, seed) => {
+          const s = el("span", "wi-round-side");
+          s.appendChild(logoImg(team(t.id).abbr, "wi-logo"));
+          s.appendChild(el("span", "wi-round-num", String(seed)));
+          s.appendChild(el("span", "wi-nick", team(t.id).nick));
+          return s;
+        };
+        row.appendChild(side(away, PLAYOFF_TEAMS - hi + 1));
+        row.appendChild(el("span", "wi-at", "at"));
+        row.appendChild(side(home, hi + 1));
+        card.appendChild(row);
+      }
+      line("First-round bye:", team(inside[0].id).nick);
+    }
+    wrap.appendChild(card);
+  });
+}
+
+function drawWhatIfStrip(strip, seeds, today) {
+  strip.replaceChildren();
+  seeds.forEach((c, ci) => {
+    const row = el("span", "wi-strip-row");
+    row.setAttribute("aria-hidden", "true");
+    row.appendChild(el("span", "wi-strip-conf", c.conf));
+    c.order.slice(0, PLAYOFF_TEAMS).forEach((t, i) => {
+      const move = whatIfMove(t.id, i + 1, today[ci]);
+      const cell = el("span", "wi-strip-team" + (move && move.cls === "in" ? " in" : "") + (c.guess.has(t.id) ? " guess" : ""));
+      cell.appendChild(logoImg(team(t.id).abbr, "wi-logo"));
+      row.appendChild(cell);
+    });
+    strip.appendChild(row);
+  });
+  strip.appendChild(el("span", "tq-sr", "See the full playoff picture"));
+}
+
+/* A division's rows, best first. The bot sends them by record, then point difference; teams
+   level on record go in Madden's own order when its seeds are in, so this view and the
+   what-if never put the same two teams in a different order. */
+function divisionOrder(rows) {
+  const seeds = new Set((DATA.standings || []).map((r) => `${r.conference}|${r.seed}`));
+  if (seeds.size !== (DATA.standings || []).length || !rows.every((r) => r.seed >= 1)) return rows;
+  return [...rows].sort((a, b) => (Math.abs(rowShare(a) - rowShare(b)) < 1e-9 ? a.seed - b.seed : rowShare(b) - rowShare(a)));
+}
+
 function renderStandings(view) {
+  const season = whatIfSeason();
+  const body = el("div");
+  const draw = () => {
+    body.replaceChildren();
+    if (season && whatIf.on) renderWhatIf(body, season); else renderDivisions(body);
+  };
+  if (season) view.appendChild(pillRow([[false, "Standings"], [true, "Playoff what-if"]], whatIf.on, (on) => { whatIf.on = on; redrawInPlace(draw); }));
+  view.appendChild(body);
+  draw();
+}
+
+function renderDivisions(view) {
   const byDivision = new Map();
   for (const row of DATA.standings || []) {
     if (!byDivision.has(row.division)) byDivision.set(row.division, []);
@@ -1499,7 +2037,7 @@ function renderStandings(view) {
     const block = el("div", "division-block");
     block.appendChild(el("div", "division-label", division));
     const card = el("div", "card");
-    for (const row of rows) {
+    for (const row of divisionOrder(rows)) {
       const t = team(row.teamId);
       const r = el("button", "standings-row row-link");
       r.type = "button";
@@ -1546,40 +2084,300 @@ function renderRankings(view) {
   view.appendChild(card);
 }
 
-function renderLeaders(view) {
-  const boards = DATA.leaders || [];
-  if (!boards.length) { view.appendChild(el("div", "empty", "No stats yet this season.")); return; }
+/* ---------- Leaders ----------
+   This season's boards come in site.json. Finished seasons, and any season's playoffs, are
+   each in a file of their own (seasons/<key>.json, written by siteSeasons.ts), fetched when
+   someone asks for one here or opens a player's card; site.json only lists them
+   (DATA.seasons, newest first). With nothing saved the tab is the plain boards it was
+   before (2026-12-30). */
+const leadersView = { season: null, part: null }; // season = key, or RECORD_BOOK; part = "regular" | "playoffs"; null = not picked (renderLeaders)
+const RECORD_BOOK = "records";
+const seasonCache = new Map(); // key -> what loadLogWeek holds
+
+function seasonList() {
+  const list = Array.isArray(DATA.seasons) ? DATA.seasons : [];
+  return list.filter((s) => s && typeof s.key === "string" && s.key && typeof s.label === "string");
+}
+const savedSeasons = () => seasonList().filter((s) => s.updatedAt);
+const seasonNow = () => seasonList().find((s) => s.now) || null;
+/** Whether some of a season's box scores never came in, so its totals run low. `s` = { games, played }. */
+const statsShort = (s) => Boolean(s) && s.played != null && s.games < s.played;
+function loadSeason(ref) {
+  return loadLogWeek(seasonCache, `seasons/${encodeURIComponent(ref.key)}.json`, ref, (d) => d.players && typeof d.players === "object" && Array.isArray(d.boards) && !!d.regular);
+}
+/** "2026 season" -> "2026", for a table cell; "Season 1" stays whole. */
+const shortSeason = (label) => String(label).replace(/ season$/, "");
+/** Whose card a saved season's player opens, or null once he's out of the league (or his id is someone else's: siteSeasons.ts). */
+const seasonPlayerId = (key) => (/^\d+$/.test(key) && playerById(Number(key)) ? Number(key) : null);
+
+function leaderTappable(node, id) {
+  if (id != null) logTappable(node, () => openPlayerCard(id));
+  return node;
+}
+
+function leaderTopRow(row, sub, unit) {
+  const topRow = leaderTappable(el("div", "leader-top"), row.id);
+  topRow.appendChild(avatar(row));
+  const who = el("div", "who");
+  who.appendChild(el("div", "name", row.name));
+  who.appendChild(el("div", "sub", sub));
+  topRow.appendChild(who);
+  const val = el("div", "val", row.value.toLocaleString());
+  val.appendChild(el("small", null, unit));
+  topRow.appendChild(val);
+  return topRow;
+}
+
+/** One board: the leader large, the rest under him. `teams` are that season's own (null = today's). */
+function leaderCard(board, teams) {
+  const card = el("div", "card leader-card");
+  card.appendChild(el("div", "leader-head", board.label));
+  const teamOf = (id) => (teams ? teams[id] || { nick: "", abbr: "" } : team(id));
+  const [top, ...others] = board.rows;
+  card.appendChild(leaderTopRow(top, [top.position, teamOf(top.teamId).nick].filter(Boolean).join(" · "), board.unit));
+  others.forEach((row, i) => {
+    const r = leaderTappable(el("div", "leader-row"), row.id);
+    r.appendChild(el("span", "pos-num", String(i + 2)));
+    r.appendChild(avatar(row));
+    r.appendChild(el("span", "name", row.name));
+    r.appendChild(el("span", "sub", teamOf(row.teamId).abbr));
+    r.appendChild(el("span", "val", row.value.toLocaleString()));
+    card.appendChild(r);
+  });
+  return card;
+}
+
+/** A saved player as the row the boards draw. */
+function seasonRow(key, p, value, teamId) {
+  return { id: seasonPlayerId(key), name: p.n, position: p.pos, teamId: teamId ?? p.t, portraitId: p.portraitId, value };
+}
+
+/** A saved season's boards, one part of it, in the shape site.json sends this season's. */
+function seasonBoards(data, part) {
+  return data.boards.map((b) => {
+    const rows = Object.entries(data.players)
+      .map(([key, p]) => ({ key, p, value: p[part] && p[part][b.group] ? p[part][b.group][b.stat] : undefined }))
+      .filter((x) => x.value > 0)
+      .sort((x, y) => y.value - x.value)
+      .slice(0, 5)
+      .map((x) => seasonRow(x.key, x.p, x.value));
+    return { ...b, rows };
+  }).filter((b) => b.rows.length);
+}
+
+/** Said whenever box scores are missing: a total that runs low mustn't pass for the whole season. */
+const statsShortText = (s, what) => `Stats are in for ${s.games} of the ${s.played} ${what}, so these totals run low.`;
+function seasonCoverageNote(s, what) {
+  return statsShort(s) ? el("div", "log-meta leaders-note", statsShortText(s, what)) : null;
+}
+
+/** Every stat's best season and best single game, over all the seasons on record. */
+function recordBook(refs) {
+  const wrap = el("div");
+  const seasons = refs.map((ref) => loadSeason(ref).data).reverse(); // oldest first: the first to do it keeps a tied record
+  const boards = new Map();
+  for (const s of seasons) for (const b of s.boards) if (!boards.has(b.key)) boards.set(b.key, b);
   const grid = el("div", "grid leaders-grid");
-  for (const board of boards) {
+  for (const b of boards.values()) {
+    let season = null, game = null;
+    for (const s of seasons) {
+      for (const [key, p] of Object.entries(s.players)) {
+        const v = p.regular && p.regular[b.group] ? p.regular[b.group][b.stat] : undefined;
+        if (v > (season ? season.value : 0)) season = { s, key, p, value: v };
+      }
+      const g = (s.bestGames || {})[b.key];
+      if (g && s.players[g.id] && g.value > (game ? game.value : 0)) game = { s, key: g.id, p: s.players[g.id], value: g.value, g };
+    }
+    if (!season) continue;
     const card = el("div", "card leader-card");
-    card.appendChild(el("div", "leader-head", board.label));
-    const [top, ...others] = board.rows;
-
-    const topRow = el("div", "leader-top row-tappable");
-    topRow.addEventListener("click", () => openPlayerCard(top.id));
-    topRow.appendChild(avatar(top));
-    const who = el("div", "who");
-    who.appendChild(el("div", "name", top.name));
-    who.appendChild(el("div", "sub", `${top.position} · ${team(top.teamId).nick}`));
-    topRow.appendChild(who);
-    const val = el("div", "val", top.value.toLocaleString());
-    val.appendChild(el("small", null, board.unit));
-    topRow.appendChild(val);
-    card.appendChild(topRow);
-
-    others.forEach((row, i) => {
-      const r = el("div", "leader-row row-tappable");
-      r.addEventListener("click", () => openPlayerCard(row.id));
-      r.appendChild(el("span", "pos-num", String(i + 2)));
-      r.appendChild(avatar(row));
-      r.appendChild(el("span", "name", row.name));
-      r.appendChild(el("span", "sub", team(row.teamId).abbr));
-      r.appendChild(el("span", "val", row.value.toLocaleString()));
-      card.appendChild(r);
-    });
+    card.appendChild(el("div", "leader-head", b.label));
+    const nick = (s, id) => (s.teams[id] || {}).nick;
+    card.appendChild(leaderTopRow(seasonRow(season.key, season.p, season.value), ["Season", shortSeason(season.s.label), nick(season.s, season.p.t)].filter(Boolean).join(" · "), b.unit));
+    if (game) {
+      const opp = nick(game.s, game.g.opp);
+      const row = leaderTopRow(seasonRow(game.key, game.p, game.value, game.g.t), `Game · ${shortSeason(game.s.label)} Week ${game.g.week + 1}${opp ? ` vs ${opp}` : ""}`, b.unit);
+      row.classList.add("leader-second");
+      card.appendChild(row);
+    }
     grid.appendChild(card);
   }
-  view.appendChild(grid);
+  const firstGames = seasons.find((s) => Object.keys(s.bestGames || {}).length);
+  const missing = refs.some(statsShort);
+  wrap.appendChild(el("div", "log-meta leaders-note", [
+    `Best season and best single game since ${shortSeason(seasons[0].label)}, regular season only.`,
+    firstGames && firstGames !== seasons[0] ? `Single games are on record from ${shortSeason(firstGames.label)} on.` : "",
+    missing ? "Some games' stats are missing, so a true record may be higher." : "",
+  ].filter(Boolean).join(" ")));
+  wrap.appendChild(grid);
+  return wrap;
+}
+
+function renderLeaders(view) {
+  const boards = DATA.leaders || [];
+  const saved = savedSeasons();
+  const now = seasonNow();
+  if (!boards.length && !saved.length) { view.appendChild(el("div", "empty", "No stats yet this season.")); return; }
+  // This season first, stats or not, then the saved ones, then the record book (which is the
+  // regular season's: a league with only playoff stats has none yet).
+  const seasons = seasonList().filter((s) => s.now || s.updatedAt);
+  const onRecord = saved.filter((s) => s.games > 0);
+  /* What to show. A picked season that's gone from the list falls back to this one; before
+     this season has any stats, the tab opens on the newest season that has. A season with
+     nothing but playoff stats, as when a league joins at the Wild Card, opens on those. */
+  const showing = () => {
+    if (leadersView.season === RECORD_BOOK && onRecord.length) return { key: RECORD_BOOK, ref: null, part: "regular" };
+    const ref = seasons.find((s) => s.key === leadersView.season) || (boards.length ? now : saved[0]) || null;
+    const has = ref && (ref.games > 0 || (ref === now && boards.length > 0));
+    return { key: ref ? ref.key : undefined, ref, part: ref && ref.playoffs ? leadersView.part || (has ? "regular" : "playoffs") : "regular" };
+  };
+
+  const wrap = el("div");
+  const draw = () => {
+    wrap.replaceChildren();
+    const { key, ref, part } = showing();
+    if (key !== RECORD_BOOK && (!ref || (ref === now && part === "regular"))) {
+      const note = seasonCoverageNote(ref, "games played");
+      if (note && boards.length) wrap.appendChild(note);
+      if (!boards.length) { wrap.appendChild(el("div", "empty", ref && ref.playoffs ? "No regular-season stats on record." : "No stats yet this season.")); return; }
+      const grid = el("div", "grid leaders-grid");
+      for (const board of boards) grid.appendChild(leaderCard(board, null));
+      wrap.appendChild(grid);
+      return;
+    }
+    const wanted = key === RECORD_BOOK ? onRecord : [ref];
+    for (const r of wanted) {
+      const named = { ...r, label: / season$/.test(r.label) ? `the ${r.label}` : r.label }; // "Loading the 2026 season…"
+      if (logWeekPending(wrap, loadSeason(r), named, { tab: "leaders", noun: "stats", cache: seasonCache }, draw)) return;
+    }
+    if (key === RECORD_BOOK) { wrap.appendChild(recordBook(onRecord)); return; }
+    const data = loadSeason(ref).data;
+    const played = data[part] || { games: 0, played: null };
+    const note = seasonCoverageNote(played, part === "playoffs" ? "playoff games" : "games");
+    if (note) wrap.appendChild(note);
+    const shown = seasonBoards(data, part);
+    if (!shown.length) { wrap.appendChild(el("div", "empty", `No ${part === "playoffs" ? "playoff" : "regular-season"} stats on record.`)); return; }
+    const grid = el("div", "grid leaders-grid");
+    for (const board of shown) grid.appendChild(leaderCard(board, data.teams));
+    wrap.appendChild(grid);
+  };
+
+  // The lists stay on the page and only what's under them is redrawn, as on the Updates tab.
+  if (saved.length) {
+    const controls = el("div", "fa-controls log-controls leaders-controls");
+    const select = (label, options, value, onPick) => {
+      const sel = el("select", "team-select");
+      sel.setAttribute("aria-label", label);
+      for (const [v, text] of options) sel.appendChild(new Option(text, v));
+      sel.value = value;
+      sel.addEventListener("change", () => onPick(sel.value));
+      controls.appendChild(sel);
+      return sel;
+    };
+    let partPick = null;
+    const drawPart = () => {
+      if (partPick) partPick.remove();
+      const { ref, part } = showing();
+      partPick = ref && ref.playoffs ? select("Part of the season", [["regular", "Regular season"], ["playoffs", "Playoffs"]], part, (v) => { leadersView.part = v; redrawInPlace(draw); }) : null;
+    };
+    select("Season", [...seasons.map((s) => [s.key, s.label]), ...(onRecord.length ? [[RECORD_BOOK, "Record book"]] : [])], showing().key, (v) => { leadersView.season = v; drawPart(); redrawInPlace(draw); });
+    drawPart();
+    view.appendChild(controls);
+  }
+  view.appendChild(wrap);
+  draw();
+}
+
+/* A player's seasons before this one, and his playoffs, as small tables on his card: one per
+   kind of stat he has enough of to mean something (a quarterback's one catch is left out,
+   unless it's all he has). Nothing is fetched, and nothing shown, when there's no more to
+   say than his season stats. It goes under his ratings, so files that land late never push
+   down what's being read. */
+const CAREER_TABLES = [
+  { group: "pass", label: "Passing", enough: (l) => l.att >= 10, cols: [["C/A", (l) => pairOf(l.cmp, l.att)], ["Yds", "yds"], ["TD", "td"], ["INT", "int"]] },
+  { group: "rush", label: "Rushing", enough: (l) => l.att >= 10, cols: [["Att", "att"], ["Yds", "yds"], ["TD", "td"]] },
+  { group: "rec", label: "Receiving", enough: (l) => l.ct >= 5, cols: [["Rec", "ct"], ["Yds", "yds"], ["TD", "td"], ["Drops", "drp"]] },
+  { group: "def", label: "Defense", enough: (l) => l.tkl >= 5, cols: [["Tkl", "tkl"], ["Sacks", "sck"], ["INT", "int"], ["FF", "ff"]] },
+  { group: "kick", label: "Kicking", enough: (l) => l.fga + l.xpa > 0, cols: [["FG", (l) => pairOf(l.fgm, l.fga)], ["XP", (l) => pairOf(l.xpm, l.xpa)]] },
+  { group: "punt", label: "Punting", enough: (l) => l.att > 0, cols: [["Punts", "att"], ["Avg", (l) => (l.att && l.yds != null ? (l.yds / l.att).toFixed(1) : "—")]] },
+];
+const statCell = (v) => (v == null ? "—" : v.toLocaleString());
+const pairOf = (a, b) => `${statCell(a)}/${statCell(b)}`;
+
+/** Adds up one kind of stat. A stat missing from any of the lines is missing from the sum: unknown, not a smaller number. */
+function sumStatLines(lines) {
+  const keys = Object.keys(lines[0] || {}).filter((k) => lines.every((l) => l[k] != null));
+  return Object.fromEntries(keys.map((k) => [k, lines.reduce((n, l) => n + l[k], 0)]));
+}
+
+/** Fills `sec` on an open card once the player's saved seasons are in. */
+function fillCareer(sec, id, teamId) {
+  const refs = savedSeasons().filter((s) => !s.now || s.playoffs);
+  if (!refs.length) return;
+  const entries = refs.map((ref) => ({ ref, entry: loadSeason(ref) }));
+  const draw = () => {
+    sec.replaceChildren();
+    sec.className = "";
+    if (entries.some((x) => x.entry.status === "loading")) {
+      sec.className = "pcard-sec";
+      sec.appendChild(el("div", "need-depth-label", "Career in this league"));
+      sec.appendChild(el("div", "pcard-stat-empty", "Loading past seasons…"));
+      return;
+    }
+    // One season short, a career total would be wrong with nothing to show it. Dropped from
+    // the cache so the next card tries again.
+    const failed = entries.filter((x) => x.entry.status === "error");
+    if (failed.length) {
+      for (const x of failed) seasonCache.delete(x.ref.key);
+      sec.className = "pcard-sec";
+      sec.appendChild(el("div", "pcard-stat-empty", "Past seasons couldn't be loaded. Close this card and open it again to retry."));
+      return;
+    }
+    const rows = entries.filter((x) => !x.ref.now && x.entry.data.players[String(id)]).map(({ ref, entry }) => {
+      const p = entry.data.players[String(id)];
+      return { label: shortSeason(ref.label), team: (entry.data.teams[p.t] || {}).abbr || "—", lines: p.regular };
+    }).reverse();
+    const past = rows.length > 0;
+    const now = seasonNow();
+    const line = (DATA.stats || {})[String(id)];
+    if (now && line) rows.push({ label: shortSeason(now.label), team: (teamIndex.get(teamId ?? line.t) || {}).abbr || "—", lines: line }); // a free agent's line says who he earned it with
+    const playoffs = entries.map((x) => (x.entry.data.players[String(id)] || {}).playoffs).filter(Boolean);
+    if (!past && !playoffs.length) return;
+
+    const tables = CAREER_TABLES.map((t) => {
+      const seasons = rows.filter((r) => r.lines && r.lines[t.group]);
+      const post = playoffs.filter((l) => l[t.group]).map((l) => l[t.group]);
+      return { t, seasons, post, any: seasons.length + post.length > 0, main: [...seasons.map((r) => r.lines[t.group]), ...post].some((l) => t.enough(l)) };
+    }).filter((x) => x.any);
+    const shown = tables.some((x) => x.main) ? tables.filter((x) => x.main) : tables;
+    if (!shown.length) return;
+    sec.className = "pcard-sec";
+    sec.appendChild(el("div", "need-depth-label", "Career in this league"));
+    for (const { t, seasons, post } of shown) {
+      const table = el("table", "career-table");
+      const head = el("tr");
+      head.appendChild(el("th", null, t.label));
+      head.appendChild(el("th", null, "Team"));
+      for (const [label] of t.cols) head.appendChild(el("th", "num", label));
+      table.appendChild(el("thead")).appendChild(head);
+      const body = table.appendChild(el("tbody"));
+      const add = (label, teamAbbr, line, cls) => {
+        const tr = el("tr", cls);
+        tr.appendChild(el("td", null, label));
+        tr.appendChild(el("td", null, teamAbbr));
+        for (const [, get] of t.cols) tr.appendChild(el("td", "num", typeof get === "function" ? get(line) : statCell(line[get])));
+        body.appendChild(tr);
+      };
+      for (const r of seasons) add(r.label, r.team, r.lines[t.group]);
+      if (seasons.length > 1) add("Total", "", sumStatLines(seasons.map((r) => r.lines[t.group])), "career-total");
+      if (post.length) add("Playoffs", "", sumStatLines(post), "career-post");
+      sec.appendChild(table);
+    }
+    if (refs.some(statsShort) || statsShort(now)) sec.appendChild(el("div", "pcard-stat-empty career-note", "Some games' stats are missing, so these can run low."));
+  };
+  draw();
+  // The card may be gone, or another one open, by the time the files land: `sec` is then on no page.
+  const waiting = entries.filter((x) => x.entry.status === "loading").map((x) => x.entry.promise);
+  if (waiting.length) Promise.all(waiting).then(() => { if (sec.isConnected) draw(); });
 }
 
 const PERSONA_COLORS = ["#1d9bf0", "#e0245e", "#794bc4", "#17bf63"];
@@ -2094,7 +2892,7 @@ function focusQuietly(node) {
 /* Whether the drawer shows: the Trade tab with its drawer open, no page over it, and a
    queue in this site.json. */
 function tradeQueueDrawerDue() {
-  return Boolean(DATA) && viewTradeQueue && activeTab === "trade" && viewTeamId == null && viewGameId == null && tradeQueueTrades() !== null;
+  return Boolean(DATA) && viewTradeQueue && activeTab === "trade" && viewTeamId == null && viewGameId == null && !viewCompare && tradeQueueTrades() !== null;
 }
 
 function syncTradeQueueDrawer() {
@@ -2913,6 +3711,175 @@ function tqPollReminders(q, now) {
   }
 }
 
+/* ---------- Salary cap ----------
+   Each team's cap space: on its page, ranked on the Teams tab, and before and after a deal
+   in the trade builder. The cap and what a team has spent are EA's own figures
+   (site.json's standings); the space is one less the other. A figure EA didn't send is
+   said to be missing, never shown as $0. */
+
+const CAP_ROWS = 5; // expiring deals shown before "Show all", and the biggest cap hits
+const capView = { teams: "teams", expiringFor: null }; // the Teams tab's view, and the team whose every expiring deal is showing
+
+/* { cap, spent, space }, or null when EA sent no cap figures for the team. */
+function capOf(teamId) {
+  const s = (DATA.standings || []).find((r) => r.teamId === teamId);
+  const cap = Number(s && s.cap), spent = Number(s && s.capSpent);
+  return cap > 0 && spent > 0 ? { cap, spent, space: cap - spent } : null;
+}
+/* "$52.7M", or "$23.4M over" for a team over the cap. */
+function capSpaceText(space) {
+  return (fmtMoney(Math.abs(space)) || "$0") + (space < 0 ? " over" : "");
+}
+/* Every team with cap figures, most space first. */
+function capRanking() {
+  return (DATA.teams || []).map((t) => ({ t, c: capOf(t.teamId) })).filter((r) => r.c)
+    .sort((a, b) => b.c.space - a.c.space || a.t.nick.localeCompare(b.t.nick));
+}
+/* Deals in their last year: the Free Agents tab's Upcoming rule (yrsLeft 1; 0 is the practice squad). */
+function expiringDeals(teamId) {
+  return rosterOf(teamId).filter((p) => p.yrsLeft === 1).sort((a, b) => b.ovr - a.ovr);
+}
+
+/* The team page's Salary Cap card. */
+function renderTeamCap(view, teamId) {
+  const c = capOf(teamId);
+  const hits = rosterOf(teamId).filter((p) => p.capHit > 0).sort((a, b) => b.capHit - a.capHit).slice(0, CAP_ROWS);
+  if (!c && !hits.length) return;
+  const ranked = capRanking();
+  const place = ranked.findIndex((r) => r.t.teamId === teamId) + 1;
+  view.appendChild(sectionHead("Salary Cap", c ? `#${place} of ${ranked.length} in cap space` : "cap space not reported"));
+  const card = el("div", "card cap-card");
+  if (c) {
+    const grid = el("div", "cap-grid");
+    for (const [val, label, over] of [
+      [fmtMoney(Math.abs(c.space)) || "$0", c.space < 0 ? "Over the cap" : "Cap space", c.space < 0],
+      [fmtMoney(c.spent), "Spent"],
+      [fmtMoney(c.cap), "League cap"],
+    ]) {
+      const cell = el("div", "id-cell");
+      cell.appendChild(el("div", "id-cell-val" + (over ? " cap-over" : ""), val));
+      cell.appendChild(el("div", "id-cell-label", label));
+      grid.appendChild(cell);
+    }
+    card.appendChild(grid);
+  }
+  const row = (p, sub) => {
+    const d = el("div", "need-depth-row");
+    logTappable(d, () => openPlayerCard(p.id));
+    d.appendChild(avatar({ name: p.name, teamId, portraitId: p.portraitId }));
+    d.appendChild(el("span", "wire-name", p.name));
+    d.appendChild(el("span", "wire-sub cap-row-sub", sub));
+    d.appendChild(el("span", "cap-row-val", fmtMoney(p.capHit) || "—"));
+    return d;
+  };
+  if (hits.length) {
+    card.appendChild(el("div", "need-depth-label", "Biggest cap hits"));
+    for (const p of hits) card.appendChild(row(p, [p.pos, p.yrsLeft > 0 ? `${p.yrsLeft} yr${p.yrsLeft === 1 ? "" : "s"} left` : null].filter(Boolean).join(" · ")));
+  }
+  const expiring = expiringDeals(teamId);
+  if (expiring.length) {
+    const all = capView.expiringFor === teamId || expiring.length <= CAP_ROWS;
+    card.appendChild(el("div", "need-depth-label", `Expiring deals (${expiring.length})`));
+    const deals = el("div");
+    const add = (p) => deals.appendChild(row(p, `${p.pos} · ${p.ovr} OVR`));
+    (all ? expiring : expiring.slice(0, CAP_ROWS)).forEach(add);
+    card.appendChild(deals);
+    if (!all) {
+      const more = el("button", "csv-all-link cap-more", `Show all ${expiring.length} expiring deals`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        capView.expiringFor = teamId;
+        const added = expiring.slice(CAP_ROWS).map(add);
+        more.remove();
+        focusQuietly(added[0]); // the button is gone: the keyboard goes on from the first one it brought
+      });
+      card.appendChild(more);
+    }
+  }
+  if (c && hits.length) card.appendChild(el("div", "news-disclaimer id-note", "Spent is Madden's own total. It can differ from the players' cap hits added up."));
+  view.appendChild(card);
+}
+
+/* The Teams tab's Cap space view: the league ranked, teams EA sent nothing for last. */
+function renderCapRanking(view, ranked) {
+  const card = el("div", "card");
+  const unknown = (DATA.teams || []).filter((t) => !ranked.some((r) => r.t.teamId === t.teamId)).map((t) => ({ t, c: null }));
+  [...ranked, ...unknown].forEach(({ t, c }, i) => {
+    const r = el("button", "rank-row row-link");
+    r.type = "button";
+    r.addEventListener("click", () => openTeam(t.teamId));
+    r.style.setProperty("--rail", railColor(t.abbr));
+    r.appendChild(el("div", "rank-num", c ? String(i + 1) : "—"));
+    r.appendChild(logoImg(t.abbr));
+    const who = el("div", "rank-team");
+    who.appendChild(el("span", "nick", t.nick));
+    const expiring = expiringDeals(t.teamId).length;
+    who.appendChild(el("span", "sub", [c ? `${fmtMoney(c.spent)} spent` : null, expiring ? `${expiring} expiring` : null].filter(Boolean).join(" · ")));
+    r.appendChild(who);
+    r.appendChild(el("span", "cap-row-val" + (c && c.space < 0 ? " cap-over" : ""), c ? capSpaceText(c.space) : "not reported"));
+    card.appendChild(r);
+  });
+  view.appendChild(card);
+}
+
+/* ----- The trade builder's cap space ----- */
+
+/* What a player counts on his team's cap this season, or null if EA didn't say. */
+function capHitOf(p) {
+  return p.capHit != null && isFinite(p.capHit) ? p.capHit : null;
+}
+/* What he'd count for a team that trades for him. Read off the 18 players traded in one
+   league (Elite 32, 2026-11-22 to 12-24): Madden strikes the signing bonus off the deal,
+   and the new hit is the old one less this season's share of that bonus. EA doesn't send
+   the share. The bonus spread evenly over the deal, but never more than cutting him would
+   leave on this season's cap, gave the new hit exactly for 11 of the 18 and within $1.6M
+   for 16 ($9.3M out at worst); the whole old hit was $5.9M out on average.
+   That share stays with his old team: it was on the cap before the trade, and can't vanish
+   between the two sides. Whether Madden charges that team even more of the bonus couldn't
+   be read from the data (EA sends no dead money, and one day's totals don't settle it), and
+   the page says so. */
+function tradedCapHit(p) {
+  const hit = capHitOf(p);
+  if (hit === null) return null;
+  const share = p.len > 0 ? (Number(p.bonus) || 0) / p.len : 0;
+  const kept = p.savings != null ? hit - p.savings : hit;
+  return hit - Math.max(0, Math.min(share, kept, hit));
+}
+/* A side's cap space now and after the trade: null when EA sent none for the team, `after`
+   null when a player in the deal has no cap hit on file. A player takes the same amount off
+   one side as he puts on the other. Picks don't count on the cap. */
+function tradeCap(sideKey) {
+  const now = capOf(TRADE[sideKey]);
+  if (!now) return null;
+  const other = sideKey === "a" ? "b" : "a";
+  const moving = (key) => rosterOf(TRADE[key]).filter((p) => TRADE[key + "Players"].includes(p.id));
+  const out = moving(sideKey).map(tradedCapHit), inn = moving(other).map(tradedCapHit);
+  const sum = (list) => list.reduce((s, n) => s + n, 0);
+  const known = ![...out, ...inn].includes(null);
+  return { before: now.space, moved: out.length + inn.length > 0, after: known ? now.space + sum(out) - sum(inn) : null };
+}
+/* "Cap space $50.3M → $39.6M", under each side's heading. */
+function tradeCapLine(sideKey) {
+  const c = tradeCap(sideKey);
+  const line = el("div", "trade-cap", c ? `Cap space ${capSpaceText(c.before)}` : "Cap space not reported");
+  if (c && c.moved) {
+    line.appendChild(document.createTextNode(" → "));
+    line.appendChild(el("strong", c.after !== null && c.after < 0 ? "cap-over" : "", c.after === null ? "unknown" : capSpaceText(c.after)));
+  }
+  return line;
+}
+/* A side the trade leaves over the cap: said plainly, with where it is now if that's over
+   too, and never in the way of sending it. */
+function tradeCapWarnings() {
+  return ["a", "b"].map((key) => ({ key, c: tradeCap(key) }))
+    .filter(({ c }) => c && c.moved && c.after !== null && c.after < 0)
+    .map(({ key, c }) => {
+      const now = fmtMoney(-c.before), then = fmtMoney(-c.after), nick = team(TRADE[key]).nick;
+      if (c.before >= 0) return `The ${nick} would end about ${then} over the cap.`;
+      return now === then ? `The ${nick} would still be about ${then} over the cap.` : `The ${nick} would go from ${now} over the cap to about ${then} over.`;
+    });
+}
+
 /* ---------- Trade builder ----------
    Builds a trade from the rosters already in site.json and encodes it as an
    `FO1.` code — the SAME format src/discord/tradeCode.ts decodes. No server:
@@ -3070,6 +4037,7 @@ function renderTradeSide(container, sideKey) {
   head.appendChild(el("span", "label", `${t.nick} send`));
   head.appendChild(el("span", "side-total", String(sideTotal(teamId, TRADE[playersKey], TRADE[picksKey]))));
   wrap.appendChild(head);
+  if (capRanking().length) wrap.appendChild(tradeCapLine(sideKey)); // a site.json from before the cap figures has none
 
   const chips = el("div", "asset-chips");
   for (const id of TRADE[playersKey]) {
@@ -3107,9 +4075,9 @@ function renderTradeSide(container, sideKey) {
   wrap.appendChild(listCard);
 
   const renderList = () => {
-    const q = search.value.trim().toLowerCase();
+    const q = nameKey(search.value);
     list.replaceChildren();
-    const rows = rosterOf(teamId).filter((p) => !q || p.name.toLowerCase().includes(q) || p.pos.toLowerCase() === q);
+    const rows = rosterOf(teamId).filter((p) => !q || nameKey(p.name).includes(q) || p.pos.toLowerCase() === q);
     for (const p of rows.slice(0, q ? 50 : 200)) {
       const selected = TRADE[playersKey].includes(p.id);
       const item = el("button", "roster-item" + (selected ? " selected" : ""));
@@ -3198,6 +4166,9 @@ function renderTrade(view) {
   renderTradeSide(sides, "a");
   renderTradeSide(sides, "b");
   view.appendChild(sides);
+  if (["a", "b"].some((key) => (tradeCap(key) || {}).moved)) {
+    view.appendChild(el("p", "news-disclaimer", "Cap space after a trade is an estimate. A player's salary moves with him, and this season's share of his signing bonus stays with his old team. Madden doesn't show what it charges that team, so it could be more."));
+  }
 
   const totalA = sideTotal(TRADE.a, TRADE.aPlayers, TRADE.aPicks);
   const totalB = sideTotal(TRADE.b, TRADE.bPlayers, TRADE.bPicks);
@@ -3213,6 +4184,7 @@ function renderTrade(view) {
   const pct = combined > 0 ? (Math.abs(totalA - totalB) / (combined / 2)) * 100 : 0;
   const verdict = !hasAssets ? "Add players or picks to either side." : pct < 10 ? `Roughly even (within ${pct.toFixed(0)}%).` : `Favors ${totalA > totalB ? team(TRADE.b).nick : team(TRADE.a).nick} by ~${pct.toFixed(0)}%.`;
   summary.appendChild(el("div", "fairness", verdict));
+  for (const text of tradeCapWarnings()) summary.appendChild(el("div", "trade-cap-warn", text));
 
   // Straight to the vote (when the league has the relay set up) is the primary CTA; the
   // copy-a-code flow stays as the always-available fallback underneath.
@@ -3406,7 +4378,7 @@ function renderTeam(view, teamId) {
 
   const back = el("button", "team-back", "← Back");
   back.type = "button";
-  back.addEventListener("click", () => closeTeam(false));
+  back.addEventListener("click", closePage);
   view.appendChild(back);
 
   // Hero banner in the team's colors with the oversized watermark
@@ -3444,7 +4416,19 @@ function renderTeam(view, teamId) {
     if (standing.defYdsRank) chips.appendChild(chip("Def Yds Rank", "#" + standing.defYdsRank));
   }
   if (t.gotwCount) chips.appendChild(chip("GOTW Features", t.gotwCount + "x"));
+  const cap = capOf(teamId);
+  if (cap) {
+    const capChip = chip(cap.space < 0 ? "Over the Cap" : "Cap Space", fmtMoney(Math.abs(cap.space)) || "$0");
+    if (cap.space < 0) capChip.children[0].classList.add("cap-over");
+    chips.appendChild(capChip);
+  }
   view.appendChild(chips);
+  if (teamIndex.has(teamId) && teamIndex.size > 1) {
+    const compare = el("button", "cmp-open", "Compare with another team");
+    compare.type = "button";
+    compare.addEventListener("click", () => openCompare({ kind: "team", a: teamId, b: null }));
+    view.appendChild(compare);
+  }
 
   // Strength of Schedule — how hard this team's slate actually is, and what's left.
   const sos = (DATA.sos || {})[String(teamId)];
@@ -3615,6 +4599,8 @@ function renderTeam(view, teamId) {
     }
     view.appendChild(logCard);
   }
+
+  renderTeamCap(view, teamId);
 
   // Draft Board — every position group, tappable: score meter, the engine's full
   // reasoning, and that group's actual depth chart.
@@ -4254,7 +5240,7 @@ function layoutTop(node) {
 try {
   const wide = window.matchMedia && window.matchMedia("(min-width: 900px)");
   if (wide && typeof wide.addEventListener === "function") {
-    wide.addEventListener("change", () => { if (DATA && activeTab === "draft" && viewTeamId == null && viewGameId == null && hqState.gradeTeam) render(); });
+    wide.addEventListener("change", () => { if (DATA && activeTab === "draft" && viewTeamId == null && viewGameId == null && !viewCompare && hqState.gradeTeam) render(); });
   }
 } catch {}
 
@@ -4536,7 +5522,7 @@ function renderFreeAgents(view) {
       if (bits.length) gridWrap.appendChild(el("div", "fa-advice", `${team(faView.teamId).nick} — ${bits.join(" · ")}`));
     }
 
-    const q = faView.q.trim().toLowerCase();
+    const q = nameKey(faView.q);
     // An expiring player already on the advised roster isn't a signing target —
     // he's a re-sign decision. Label him instead of scoring him against himself.
     const YOURS = { score: -1, verdict: "YOURS", reasons: [] };
@@ -4552,7 +5538,7 @@ function renderFreeAgents(view) {
     }
     const scored = pool
       .filter((p) => !posSet || posSet.includes(p.pos))
-      .filter((p) => !q || p.name.toLowerCase().includes(q))
+      .filter((p) => !q || nameKey(p.name).includes(q))
       .map((p) => (faView.teamId ? { ...p, fit: p.teamId === faView.teamId ? YOURS : fitFor(p, faView.teamId) } : p));
 
     if (lsFallback) gridWrap.appendChild(el("div", "fa-advice", "No true LS in this pool — showing OL/TE bodies you can play at long snapper, scouted on the snapper columns."));
@@ -4662,7 +5648,26 @@ function renderFreeAgents(view) {
 /* ---------- Teams directory ---------- */
 
 function renderTeams(view) {
-  view.appendChild(sectionHead("Teams", "tap a team for roster, results & CSV"));
+  // Two views of the same 32: the directory, and the league ranked by cap space (only once
+  // site.json carries cap figures).
+  const ranked = capRanking();
+  const caps = new Set(ranked.map((r) => r.c.cap));
+  const head = el("div"), body = el("div");
+  const draw = () => {
+    const byCap = capView.teams === "cap" && ranked.length > 0;
+    head.replaceChildren(byCap
+      ? sectionHead("Cap Space", caps.size === 1 ? `${fmtMoney(ranked[0].c.cap)} league cap` : undefined)
+      : sectionHead("Teams", "tap a team for roster, results & CSV"));
+    body.replaceChildren();
+    if (byCap) renderCapRanking(body, ranked); else renderTeamCards(body);
+  };
+  view.appendChild(head);
+  if (ranked.length) view.appendChild(pillRow([["teams", "All teams"], ["cap", "Cap space"]], capView.teams, (key) => { capView.teams = key; redrawInPlace(draw); }));
+  view.appendChild(body);
+  draw();
+}
+
+function renderTeamCards(view) {
   const grid = el("div", "teams-grid");
   const sorted = [...(DATA.teams || [])].sort((a, b) => a.nick.localeCompare(b.nick));
   for (const t of sorted) {
@@ -4707,7 +5712,13 @@ function renderPlayers(view) {
   // Partial re-render on input (same as FA): a full render() would replace the
   // input mid-keystroke and drop focus. Re-chunking keeps keystrokes bounded.
   search.addEventListener("input", () => { playerSearch.q = search.value; playerSearch.showAll = false; renderResults(); });
-  view.appendChild(search);
+  const controls = el("div", "fa-controls");
+  controls.appendChild(search);
+  const compare = el("button", "cmp-open", "Compare two");
+  compare.type = "button";
+  compare.addEventListener("click", () => openCompare({ kind: "player", a: null, b: null }));
+  controls.appendChild(compare);
+  view.appendChild(controls);
 
   function currentRatingCols() {
     return playerSearch.showAllCols
@@ -4748,12 +5759,12 @@ function renderPlayers(view) {
     const y = window.scrollY;
     gridWrap.replaceChildren();
 
-    const q = playerSearch.q.trim().toLowerCase();
+    const q = nameKey(playerSearch.q);
     const rows = [];
     for (const [teamId, roster] of Object.entries(DATA.rosters || {})) {
       for (const p of roster) {
         if (!matchesPos(p)) continue;
-        if (q && !p.name.toLowerCase().includes(q)) continue;
+        if (q && !nameKey(p.name).includes(q)) continue;
         rows.push({ ...p, teamId: Number(teamId) });
       }
     }
@@ -4847,6 +5858,348 @@ function renderPlayers(view) {
     window.scrollTo(0, y);
   }
   renderResults();
+}
+
+/* ---------- Compare (#compare-<id>-<id>, #compare-teams-<id>-<id>) ----------
+   Two players, or two teams, side by side in the game page's tale of the tape: a page over
+   the tab, so the address is the link to share. One row builder does both. A number the site
+   doesn't have shows a dash and never wins or loses its row, and a row where "better" is a
+   matter of taste (age, contract) marks nobody. */
+
+/* The comparison an address names, or null. One id leaves the other side to pick, and the
+   same id twice counts once. */
+function compareRoute(hash) {
+  const teams = hash.match(/^#compare-teams(?:-(\d+))?(?:-(\d+))?$/);
+  const m = teams || hash.match(/^#compare(?:-(\d+))?(?:-(\d+))?$/);
+  if (!m) return null;
+  const a = m[1] ? Number(m[1]) : null, b = m[2] ? Number(m[2]) : null;
+  return { kind: teams ? "team" : "player", a, b: b === a ? null : b };
+}
+function compareHash(c) {
+  return ["#compare", ...(c.kind === "team" ? ["teams"] : []), ...[c.a, c.b].filter((id) => id != null)].join("-");
+}
+
+/* One row: the two values, which way is better ("high", "low" or null for neither), and how
+   to write one. */
+function compareRow(label, a, b, best, show) {
+  const has = (v) => v != null && v !== "" && !Number.isNaN(v);
+  const text = (v) => (has(v) ? (show ? show(v) : String(v)) : "—");
+  const better = best && has(a) && has(b) && a !== b ? ((a > b) === (best === "high") ? "a" : "b") : null;
+  return { label, a: text(a), b: text(b), better, empty: !has(a) && !has(b) };
+}
+/* A section's rows into the card, with its heading; the rows neither side has are left out.
+   Returns the ones drawn. */
+function drawCompareRows(card, heading, rows, bars) {
+  const shown = rows.filter((r) => !r.empty);
+  if (!shown.length) return shown;
+  if (heading) card.appendChild(el("div", "tape-section-label", heading));
+  for (const r of shown) {
+    if (r.a === r.b) r.better = null; // ahead only in decimals the page doesn't show
+    const row = el("div", "tape-row");
+    const cell = (side, cls) => {
+      const c = el("span", cls + (r.better === side ? " better" : ""), r[side]);
+      if (r.better === side) c.appendChild(el("span", "tq-sr", " (better)"));
+      return c;
+    };
+    row.appendChild(cell("a", "tape-val"));
+    row.appendChild(el("span", "tape-label", r.label));
+    row.appendChild(cell("b", "tape-val right"));
+    if (bars) row.appendChild(compareBars(r, bars));
+    card.appendChild(row);
+  }
+  return shown;
+}
+/* The game page's split bar under a rating: each side out from the middle, 99 filling its
+   half. For the eye only, the numbers say it. */
+function compareBars(r, colors) {
+  const wrap = el("div", "fx-cmp");
+  wrap.setAttribute("aria-hidden", "true");
+  for (const [side, cls] of [["a", "away"], ["b", "home"]]) {
+    const half = el("span", "fx-cmp-side " + cls);
+    const v = Number(r[side]);
+    if (Number.isFinite(v)) half.appendChild(fxBar(Math.max(0, Math.min(99, v)) / 99, colors[side], r.better && r.better !== side ? "trail" : ""));
+    wrap.appendChild(half);
+  }
+  return wrap;
+}
+
+const DEV_NAMES = Object.fromEntries(Object.entries(DEV_ORDER).map(([name, n]) => [n, name]));
+
+function comparePlayerBasics(hitA, hitB) {
+  const p = hitA.p, q = hitB.p;
+  const free = (x) => !fmtMoney(dealTotal(x));
+  const plain = (label, f) => { const a = f(p), b = f(q); return compareRow(label, a, b, null); };
+  // A free agent has no contract, which isn't the same as one the site doesn't know.
+  const deal = (label, f) => {
+    const [a, b] = [hitA, hitB].map((h) => (h.teamId == null ? "None" : free(h.p) ? null : f(h.p)));
+    return compareRow(label, a === b && a === "None" ? null : a, a === b && a === "None" ? null : b, null);
+  };
+  return [
+    compareRow("Overall", p.ovr, q.ovr, "high"),
+    compareRow("Dev trait", DEV_ORDER[p.dev], DEV_ORDER[q.dev], "high", (n) => DEV_NAMES[n]),
+    compareRow("Trade value", p.value, q.value, "high", (n) => n.toLocaleString()),
+    plain("Age", (x) => x.age),
+    plain("Years pro", (x) => x.yrs),
+    deal("Contract", (x) => (dealPerYear(x) ? `${fmtMoney(dealPerYear(x))}/yr` : fmtMoney(dealTotal(x)))),
+    deal("Years left", (x) => x.yrsLeft),
+  ];
+}
+
+/* The season's box-score numbers that go with a position, so a quarterback's one catch
+   doesn't fill the page. Two positions show only the ones both have. */
+const GROUP_STATS = {
+  QB: ["pass", "rush"], RB: ["rush", "rec"], WR: ["rec"], TE: ["rec"], OL: [], LS: [],
+  EDGE: ["def"], DT: ["def"], LB: ["def"], CB: ["def"], S: ["def"], Specialists: ["kick", "punt"],
+};
+const COMPARE_STATS = {
+  pass: [
+    ["Passing yards", (s) => s.yds, "high"], ["Passing TDs", (s) => s.td, "high"], ["Interceptions thrown", (s) => s.int, "low"],
+    ["Completions", (s) => (s.att ? (100 * s.cmp) / s.att : null), "high", (n) => n.toFixed(1) + "%"],
+  ],
+  rush: [
+    ["Rushing yards", (s) => s.yds, "high"], ["Rushing TDs", (s) => s.td, "high"],
+    ["Yards per carry", (s) => (s.att ? s.yds / s.att : null), "high", (n) => n.toFixed(1)],
+  ],
+  rec: [["Catches", (s) => s.ct, "high"], ["Receiving yards", (s) => s.yds, "high"], ["Receiving TDs", (s) => s.td, "high"], ["Drops", (s) => s.drp, "low"]],
+  def: [["Tackles", (s) => s.tkl, "high"], ["Sacks", (s) => s.sck, "high"], ["Interceptions", (s) => s.int, "high"], ["Forced fumbles", (s) => s.ff, "high"]],
+  kick: [
+    ["Field goals made", (s) => (s.fga ? (100 * s.fgm) / s.fga : null), "high", (n) => Math.round(n) + "%"],
+    ["Extra points made", (s) => (s.xpa ? (100 * s.xpm) / s.xpa : null), "high", (n) => Math.round(n) + "%"],
+  ],
+  punt: [["Yards per punt", (s) => (s.att ? s.yds / s.att : null), "high", (n) => n.toFixed(1)]],
+};
+/* While some box scores are missing, two players with different numbers of weeks can't be
+   told apart on totals: the one with more weeks on record would win every row. Those rows
+   mark nobody; the averages (COMPARE_STATS's rows with their own way to be written) still do. */
+function compareUneven(p, q) {
+  const [a, b] = [p, q].map((x) => ((DATA.stats || {})[String(x.id)] || {}).w);
+  return statsShort(seasonNow()) && Boolean(a && b && a !== b);
+}
+/* What the missing box scores do to the rows shown, or null with none missing. */
+function compareStatsNote(p, q, rows) {
+  const now = seasonNow();
+  if (!statsShort(now)) return null;
+  const totals = rows.filter((r) => r.total);
+  if (!totals.length) return `Stats are in for ${now.games} of the ${now.played} games played.`;
+  const unmarked = compareUneven(p, q) && totals.some((r) => r.a !== "—" && r.b !== "—");
+  return statsShortText(now, "games played") + (unmarked ? " These two don't have the same number of weeks in, so their totals aren't marked." : "");
+}
+function comparePlayerStats(p, q) {
+  const lines = [p, q].map((x) => (DATA.stats || {})[String(x.id)] || {});
+  const uneven = compareUneven(p, q);
+  const wanted = [p, q].map((x) => GROUP_STATS[POS_TO_GROUP[x.pos]] || Object.keys(COMPARE_STATS));
+  const rows = [];
+  for (const [group, defs] of Object.entries(COMPARE_STATS)) {
+    if (!wanted.every((w) => w.includes(group))) continue;
+    const [a, b] = lines.map((l) => l[group]);
+    if (!a && !b) continue;
+    for (const [label, of, best, show] of defs) {
+      rows.push({ ...compareRow(label, a && of(a), b && of(b), show || !uneven ? best : null, show || ((n) => n.toLocaleString())), total: !show });
+    }
+  }
+  if (rows.length && (lines[0].w || lines[1].w)) rows.unshift(compareRow("Weeks with stats", lines[0].w, lines[1].w, null));
+  return rows;
+}
+
+/* The ratings worth setting side by side: the position's key ratings (the player card's own
+   list). Two positions share the ones on both lists and the all-round ones. */
+function compareRatingKeys(p, q) {
+  const general = GROUP_RATING_COLS[""];
+  const list = (x) => GROUP_RATING_COLS[POS_TO_GROUP[x.pos]] || general;
+  const a = list(p), b = list(q);
+  return a === b ? a : [...new Set([...a.filter((k) => b.includes(k)), ...general])];
+}
+
+/* Two teams, from the numbers the team page's chips show. */
+function compareTeamRows(a, b) {
+  const of = (list, id) => (list || []).find((r) => r.teamId === id) || {};
+  const sa = of(DATA.standings, a), sb = of(DATA.standings, b);
+  const share = (s) => (s.teamId == null ? null : rowShare(s));
+  const rec = compareRow("Record", share(sa), share(sb), "high");
+  if (rec.a !== "—") rec.a = record(a);
+  if (rec.b !== "—") rec.b = record(b);
+  const ta = team(a), tb = team(b);
+  const grade = compareRow("Roster grade", ta.grade && ta.grade.percentile, tb.grade && tb.grade.percentile, "high");
+  if (ta.grade) grade.a = ta.grade.letter;
+  if (tb.grade) grade.b = tb.grade.letter;
+  const rank = (n) => "#" + n;
+  const sos = (id) => ((DATA.sos || {})[String(id)] || {}).rank;
+  const space = (id) => (capOf(id) || {}).space;
+  return [
+    rec,
+    compareRow("Power rank", of(DATA.rankings, a).rank, of(DATA.rankings, b).rank, "low", rank),
+    compareRow("Team overall", ta.ovr, tb.ovr, "high"),
+    grade,
+    compareRow("Points a game", sa.ptsFor, sb.ptsFor, "high"),
+    compareRow("Points allowed", sa.ptsAgainst, sb.ptsAgainst, "low"),
+    compareRow("Point difference", sa.netPts, sb.netPts, "high", (n) => (n > 0 ? "+" + n : String(n))),
+    // EA sends 0 for a rank it hasn't worked out.
+    compareRow("Offense by yards", sa.offYdsRank || null, sb.offYdsRank || null, "low", rank),
+    compareRow("Defense by yards", sa.defYdsRank || null, sb.defYdsRank || null, "low", rank),
+    compareRow("Cap space", space(a), space(b), "high", capSpaceText),
+    compareRow("Hardest schedule", sos(a), sos(b), null, rank),
+  ];
+}
+
+/* The page. A side with nobody in it shows a picker under the two heads. */
+function renderCompare(view, c) {
+  const teams = c.kind === "team";
+  const back = el("button", "team-back", "← Back");
+  back.type = "button";
+  back.addEventListener("click", closePage);
+
+  const find = (id) => (id == null ? null : teams ? (teamIndex.has(id) ? { teamId: id } : null) : playerById(id));
+  const hits = { a: find(c.a), b: find(c.b) };
+  const missing = ["a", "b"].filter((s) => c[s] != null && !hits[s]);
+
+  const page = el("div", "cmp");
+  page.appendChild(back);
+  const title = sectionHead(teams ? "Compare teams" : "Compare players");
+  title.firstChild.id = "compare-title";
+  if (hits.a && hits.b) title.appendChild(ruleCopyButton(null, "compare-title", location.origin + location.pathname + compareHash(c)));
+  page.appendChild(title);
+  if (missing.length) page.appendChild(el("div", "game-notice", teams ? "That link names a team this league doesn't have. Pick another below." : "That link names a player who isn't on a team or in free agency any more. Pick another below."));
+
+  const card = el("div", "card game-tape cmp-card");
+  const heads = el("div", "cmp-heads");
+  for (const s of ["a", "b"]) heads.appendChild(compareHead(c, s, hits[s]));
+  card.appendChild(heads);
+
+  page.appendChild(card);
+  let picker = null;
+  if (hits.a && hits.b) {
+    const rows = teams ? drawCompareRows(card, null, compareTeamRows(c.a, c.b)) : comparePlayers(card, hits.a, hits.b);
+    page.appendChild(el("div", "news-disclaimer", [
+      rows.some((r) => r.better) ? "The arrow points to the better number." : "",
+      teams ? (rows.some((r) => r.label === "Hardest schedule") ? "Schedule isn't marked: #1 has the hardest." : "") : "Age and contract aren't marked: which is better depends on your team.",
+      rows.some((r) => r.a === "—" || r.b === "—") ? "A dash means the site doesn't have that number." : "",
+    ].filter(Boolean).join(" ")));
+  } else {
+    picker = teams ? compareTeamPicker(c, hits) : comparePlayerPicker(c, hits);
+    page.appendChild(picker);
+  }
+  view.appendChild(page);
+
+  const focus = compareFocus;
+  compareFocus = null;
+  if (focus === "picker") focusQuietly(picker && !teams ? picker.firstChild : picker);
+  else if (focus) focusQuietly(heads.children[focus === "a" ? 0 : 1].firstChild);
+}
+
+/* Two players' sections into the card. Returns every row drawn. */
+function comparePlayers(card, hitA, hitB) {
+  const p = hitA.p, q = hitB.p;
+  const color = (hit) => (hit.teamId == null ? "var(--text-faint)" : railColor(team(hit.teamId).abbr));
+  const basics = drawCompareRows(card, null, comparePlayerBasics(hitA, hitB));
+  const same = p.pos === q.pos || (POS_TO_GROUP[p.pos] && POS_TO_GROUP[p.pos] === POS_TO_GROUP[q.pos]);
+  const rat = (x, k) => (x.rat ? x.rat[k] : null);
+  const ratings = drawCompareRows(card, same ? "Key ratings" : "Ratings both use", compareRatingKeys(p, q).map((k) => compareRow(RATING_NAMES[k] || k, rat(p, k), rat(q, k), "high")), { a: color(hitA), b: color(hitB) });
+  if (!same) card.appendChild(el("div", "tape-h2h", "Different positions. Overall is graded within each position, so trade value is the fairer line."));
+  const stats = drawCompareRows(card, "Season stats", comparePlayerStats(p, q));
+  if (stats.length) {
+    const note = compareStatsNote(p, q, stats);
+    if (note) card.appendChild(el("div", "tape-h2h", note));
+  } else {
+    card.appendChild(el("div", "tape-section-label", "Season stats"));
+    card.appendChild(el("div", "tape-h2h", same ? "No box-score stats for either this season." : "Nothing to line up: these positions are measured by different stats."));
+  }
+  return [...basics, ...ratings, ...stats];
+}
+
+/* One side's face, name and place, which opens his card (or the team's page), with Change
+   under it; or an empty seat. */
+function compareHead(c, side, hit) {
+  const head = el("div", "cmp-head");
+  if (!hit) {
+    head.appendChild(el("div", "cmp-seat", "?"));
+    head.appendChild(el("div", "cmp-sub", c.kind === "team" ? "Pick a team" : "Pick a player"));
+    return head;
+  }
+  const t = hit.teamId != null ? team(hit.teamId) : null;
+  const who = el("button", "cmp-who");
+  who.type = "button";
+  if (hit.p) {
+    who.appendChild(avatar({ name: hit.p.name, teamId: hit.teamId ?? -1, portraitId: hit.p.portraitId }, "cmp-face"));
+    who.appendChild(el("span", "cmp-name", hit.p.name));
+    who.appendChild(el("span", "cmp-sub", `${hit.p.pos} · ${t ? t.nick : "Free agent"}`));
+    who.addEventListener("click", () => openPlayerCard(hit.p.id));
+  } else {
+    who.appendChild(logoImg(t.abbr, "cmp-logo"));
+    who.appendChild(el("span", "cmp-name", t.nick));
+    who.appendChild(el("span", "cmp-sub", t.division || ""));
+    who.addEventListener("click", () => openTeam(hit.teamId));
+  }
+  head.appendChild(who);
+  const change = el("button", "rule-copy", "Change");
+  change.type = "button";
+  change.setAttribute("aria-label", `Change ${hit.p ? hit.p.name : t.nick}`);
+  // On to the search for a keyboard (whose clicks count 0), never for a finger: it would bring
+  // up the phone's own keyboard over the names to pick from.
+  change.addEventListener("click", (e) => setCompare({ ...c, [side]: null }, e && e.detail === 0 ? "picker" : null));
+  head.appendChild(change);
+  return head;
+}
+
+/* A pick takes the empty side, the left one first; a side the link named that isn't there
+   any more is let go. */
+function pickCompare(c, hits, id) {
+  if (hits.a) setCompare({ ...c, b: id }, "b");
+  else setCompare({ ...c, a: id, b: hits.b ? c.b : null }, "a");
+}
+
+/* Search over every player, free agents too. Before a letter is typed: the best at the
+   other side's position, or the best in the league. */
+function comparePlayerPicker(c, hits) {
+  const other = (hits.a || hits.b || {}).p || null;
+  const group = other && POS_TO_GROUP[other.pos];
+  const everyone = [];
+  for (const [teamId, roster] of Object.entries(DATA.rosters || {})) for (const p of roster || []) everyone.push({ p, teamId: Number(teamId) });
+  for (const p of DATA.freeAgents || []) everyone.push({ p, teamId: null });
+  const pool = everyone.filter((x) => !other || x.p.id !== other.id).sort((x, y) => y.p.ovr - x.p.ovr || x.p.name.localeCompare(y.p.name));
+
+  const wrap = el("div", "cmp-picker");
+  const search = el("input", "roster-search");
+  search.type = "search";
+  search.placeholder = other ? `Search for a player to put beside ${other.name}…` : "Search for a player…";
+  search.setAttribute("aria-label", "Search for a player");
+  wrap.appendChild(search);
+  const label = el("div", "need-depth-label");
+  wrap.appendChild(label);
+  const card = el("div", "card");
+  const list = el("div", "roster-list cmp-list");
+  card.appendChild(list);
+  wrap.appendChild(card);
+
+  const draw = () => {
+    const q = nameKey(search.value);
+    const rows = pool.filter((x) => (q ? nameKey(x.p.name).includes(q) : !group || POS_TO_GROUP[x.p.pos] === group)).slice(0, 40);
+    label.textContent = q ? "Players" : group ? "Best at his position" : "Best in the league";
+    list.replaceChildren();
+    for (const { p, teamId } of rows) {
+      const item = el("button", "roster-item");
+      item.type = "button";
+      item.appendChild(avatar({ name: p.name, teamId: teamId ?? -1, portraitId: p.portraitId }));
+      item.appendChild(el("span", "ri-name", p.name));
+      item.appendChild(el("span", "ri-sub", `${p.pos} · ${teamId == null ? "Free agent" : team(teamId).abbr}`));
+      item.appendChild(el("span", "ri-val", p.ovr == null ? "—" : String(p.ovr)));
+      item.addEventListener("click", () => pickCompare(c, hits, p.id));
+      list.appendChild(item);
+    }
+    if (!rows.length) list.appendChild(el("div", "empty", pool.length ? "No players match." : "No players here yet."));
+  };
+  search.addEventListener("input", draw);
+  draw();
+  return wrap;
+}
+
+function compareTeamPicker(c, hits) {
+  const other = (hits.a || hits.b || {}).teamId;
+  const pick = el("select", "team-select");
+  pick.setAttribute("aria-label", "Pick a team");
+  pick.appendChild(new Option("Pick a team…", ""));
+  for (const t of [...teamIndex.values()].filter((x) => x.teamId !== other).sort((x, y) => x.nick.localeCompare(y.nick))) pick.appendChild(new Option(`${t.city} ${t.nick}`, String(t.teamId)));
+  pick.addEventListener("change", () => { if (pick.value) pickCompare(c, hits, Number(pick.value)); });
+  return pick;
 }
 
 /* ---------- Weekly logs: what the Updates and Transactions tabs share ----------
@@ -5033,24 +6386,9 @@ function logTeamSelect(value, withFreeAgents, onChange) {
   return sel;
 }
 
-/** The type filter: one pill per kind, the picked one marked (aria-pressed too). */
+/** The type filter: one pill per kind. */
 function logTypePills(types, current, onPick) {
-  const row = el("div", "week-pills log-types");
-  for (const [key, label] of types) {
-    const on = current === key;
-    const pill = el("button", "week-pill" + (on ? " active" : ""), label);
-    pill.type = "button";
-    pill.setAttribute("aria-pressed", String(on));
-    pill.addEventListener("click", () => {
-      for (const b of row.children) {
-        b.classList.toggle("active", b === pill);
-        b.setAttribute("aria-pressed", String(b === pill));
-      }
-      onPick(key);
-    });
-    row.appendChild(pill);
-  }
-  return row;
+  return pillRow(types, current, onPick, "log-types");
 }
 
 /**
@@ -5985,6 +7323,8 @@ function visitPage() {
     const a = g && teamIndex.get(g.awayTeamId), h = g && teamIndex.get(g.homeTeamId);
     return { key: "game-" + viewGameId, title: a && h ? `Game: ${a.nick} at ${h.nick}` : "Game" };
   }
+  // One page to count however many players are swapped through it.
+  if (viewCompare) return viewCompare.kind === "team" ? { key: "compare-teams", title: "Compare teams" } : { key: "compare", title: "Compare players" };
   if (tradeQueueDrawerDue()) return { key: "trade-queue", title: "Trade Queue" };
   return { key: activeTab, title: NAV_NAMES[activeTab] || activeTab };
 }
@@ -6013,6 +7353,9 @@ let activeTab = "home";
 let lastRenderedTab = null;
 let viewTeamId = null; // non-null = the team detail page is open over the current tab
 let viewGameId = null; // non-null = a game page (#game-<scheduleId>) is open over the current tab
+let viewCompare = null; // { kind: "player" | "team", a, b }: a comparison (#compare-<id>-<id>) is open over the current tab
+let viewUnder = []; // viewHere() of each page under the one showing, nearest first: where its own Back goes. Kept in the history entry too, so the browser's Back and a reload keep it right. [] = the tab
+let compareFocus = null; // what the keyboard goes on from once a changed comparison is drawn: "a" | "b" (that side's face) | "picker"
 let viewRuleId = null; // a #rules-<id> link's section, scrolled to once the Rules tab is drawn
 let tabBeforeRules = "home"; // the tab showing before the Rules tab took over, for Back off a #rules link
 let viewHelpId = null; // a #help-<id> link's item, opened and scrolled to once the Help tab is drawn
@@ -6027,35 +7370,76 @@ const needsView = { sort: "need", open: null }; // draft board: sort mode + whic
 let scoreWeek = null; // "stage-week" key of a past week being browsed on Home, null = current week
 let expandedGame = null; // scheduleId of the game card expanded into its matchup panel
 
+/* What's showing, as the page opened over it remembers it: which page, and how far down. */
+function viewHere() {
+  return { team: viewTeamId, game: viewGameId, compare: viewCompare, tab: activeTab, y: window.scrollY || 0 };
+}
+/* A team or game page opened from a comparison has it under it: its Back is the comparison,
+   not the tab. From anywhere else it opens over the tab, as it always did. */
 function openTeam(teamId) {
   const from = currentViewKey();
+  if (viewCompare) viewUnder = [viewHere(), ...viewUnder];
   viewTeamId = teamId;
   viewGameId = null;
+  viewCompare = null;
   needsView.open = null;
-  try { history.pushState({ team: teamId }, "", "#team-" + teamId); } catch {}
+  try { history.pushState({ team: teamId, under: viewUnder }, "", "#team-" + teamId); } catch {}
   fxOpen("team", from, render);
-}
-function closeTeam(viaHistory) {
-  const from = currentViewKey();
-  viewTeamId = null;
-  if (!viaHistory) { try { history.pushState(null, "", tabUrl(activeTab)); } catch {} }
-  fxClose(from, render);
 }
 function openGame(scheduleId) {
   const from = currentViewKey();
+  if (viewCompare) viewUnder = [viewHere(), ...viewUnder];
   viewGameId = scheduleId;
   viewTeamId = null;
-  try { history.pushState({ game: scheduleId }, "", "#game-" + scheduleId); } catch {}
+  viewCompare = null;
+  try { history.pushState({ game: scheduleId, under: viewUnder }, "", "#game-" + scheduleId); } catch {}
   fxOpen("game", from, render);
 }
-function closeGame(viaHistory) {
-  const from = currentViewKey();
+/* A comparison opens over whatever was showing (a player's card on a team page, usually, or
+   another comparison), and its Back returns there. */
+function openCompare(c) {
+  viewUnder = [viewHere(), ...viewUnder];
+  viewCompare = c;
+  viewTeamId = null;
   viewGameId = null;
-  if (!viaHistory) { try { history.pushState(null, "", tabUrl(activeTab)); } catch {} }
-  fxClose(from, render);
+  try { history.pushState({ compare: true, under: viewUnder }, "", compareHash(c)); } catch {}
+  fxGo("open", render);
 }
-/* The page a URL fragment names: #team-<id> or #game-<scheduleId> (the link the Discord
-   matchup breakdown posts); or the tab, #rules / #rules-<id> (the links bot posts put
+/* Another player or team on the page already open: the same page at a new address, so Back
+   leaves the comparison and never steps through every change. `focus`: what the keyboard goes
+   on from, since the button just pressed isn't on the new page (renderCompare). */
+function setCompare(c, focus) {
+  viewCompare = c;
+  compareFocus = focus || null;
+  try { history.replaceState({ compare: true, under: viewUnder }, "", compareHash(c)); } catch {}
+  render();
+}
+/* The Back button on a page over the tab: to the page under it, scrolled to where it was
+   left, or to the tab. */
+function closePage() {
+  const from = currentViewKey();
+  const [under, ...rest] = viewUnder;
+  viewUnder = rest;
+  viewTeamId = under ? under.team : null;
+  viewGameId = under ? under.game : null;
+  viewCompare = under ? under.compare : null;
+  const page = viewTeamId != null || viewGameId != null || viewCompare;
+  try { history.pushState(page ? { under: rest } : null, "", page ? "#" + currentViewKey() : tabUrl(activeTab)); } catch {}
+  fxClose(from, () => {
+    render();
+    if (under && under.tab === activeTab) window.scrollTo(0, under.y);
+  });
+}
+/* The pages under the one an address opens, as its history entry kept them. An address that
+   was typed, or followed from a link, has none: its Back is the tab. */
+function pagesUnder() {
+  try {
+    const kept = history.state && history.state.under;
+    return Array.isArray(kept) ? kept : [];
+  } catch { return []; }
+}
+/* The page a URL fragment names: #team-<id>, #game-<scheduleId> (the link the Discord
+   matchup breakdown posts) or #compare-<id>-<id> (compareRoute); or the tab, #rules / #rules-<id> (the links bot posts put
    where arguments start), #help / #help-<id> (the how-to), #trade-queue (the Trade tab
    with its Trade Queue drawer open) or #draft (the Draft tab, Draft HQ's old address).
    Read on load and on every back / forward. */
@@ -6065,6 +7449,9 @@ function routeFromHash() {
   const game = hash.match(/^#game-(\d+)$/);
   viewTeamId = team ? Number(team[1]) : null;
   viewGameId = game ? Number(game[1]) : null;
+  viewCompare = compareRoute(hash);
+  const over = team || game || viewCompare; // a page over the tab, which stays as it was under it
+  viewUnder = over ? pagesUnder() : [];
   const draft = hash === "#draft";
   const rules = rulesRoute(hash);
   const help = helpRoute(hash);
@@ -6076,7 +7463,7 @@ function routeFromHash() {
   // The drawer is the Trade tab's: a page over the tab keeps it for when the page closes
   // (a team page opened from a player in it); any other address closes it, and
   // #trade-queue opens it again below.
-  if (!team && !game) viewTradeQueue = false;
+  if (!over) viewTradeQueue = false;
   if (rules) {
     // A league without rules has no Rules tab: its link opens Home.
     if (!hasRules()) { activeTab = "home"; return; }
@@ -6112,16 +7499,16 @@ function routeFromHash() {
     // is the one under any link already showing (and on the Draft tab, the one under it stays).
     tabBeforeDraft = tabUnderLinks();
     activeTab = "draft";
-  } else if (activeTab === "draft" && !team && !game) {
+  } else if (activeTab === "draft" && !over) {
     // Back off a #draft link onto the bare address: the tab that was showing before it.
     activeTab = tabBeforeDraft;
-  } else if (activeTab === "rules" && !team && !game) {
+  } else if (activeTab === "rules" && !over) {
     // Back off a #rules link onto the bare address: the tab that was showing before it.
     activeTab = tabBeforeRules;
-  } else if (activeTab === "help" && !team && !game) {
+  } else if (activeTab === "help" && !over) {
     // Back off a #help link onto the bare address, the same way.
     activeTab = tabBeforeHelp;
-  } else if (activeTab === "trade" && tabBeforeTradeQueue !== null && !team && !game) {
+  } else if (activeTab === "trade" && tabBeforeTradeQueue !== null && !over) {
     // Back off a #trade-queue link onto the bare address, the same way.
     activeTab = tabBeforeTradeQueue;
     tabBeforeTradeQueue = null;
@@ -6163,9 +7550,9 @@ function tabUrl(name) {
   return location.pathname + location.search + (name === "rules" ? "#rules" : name === "help" ? "#help" : name === "draft" ? "#draft" : name === "trade" && viewTradeQueue ? "#trade-queue" : "");
 }
 
-/* Which page is showing: a tab's name, or "team-<id>" / "game-<id>". */
+/* Which page is showing: a tab's name, or "team-<id>" / "game-<id>" / "compare-<id>-<id>". */
 function currentViewKey() {
-  return viewTeamId != null ? "team-" + viewTeamId : viewGameId != null ? "game-" + viewGameId : activeTab;
+  return viewTeamId != null ? "team-" + viewTeamId : viewGameId != null ? "game-" + viewGameId : viewCompare ? compareHash(viewCompare).slice(1) : activeTab;
 }
 
 function render() {
@@ -6188,6 +7575,7 @@ function renderView() {
   if (!DATA) { view.appendChild(el("div", "loading", "Loading league data…")); return; }
   if (viewTeamId != null) { renderTeam(view, viewTeamId); lastRenderedTab = viewKey; window.scrollTo(0, keepScroll ? y : 0); return; }
   if (viewGameId != null) { renderGame(view, viewGameId); lastRenderedTab = viewKey; window.scrollTo(0, keepScroll ? y : 0); return; }
+  if (viewCompare) { renderCompare(view, viewCompare); lastRenderedTab = viewKey; window.scrollTo(0, keepScroll ? y : 0); return; }
   renderAnchor = null;
   RENDERERS[activeTab](view);
   lastRenderedTab = viewKey;
@@ -6216,6 +7604,8 @@ function showTab(name) {
   const from = currentViewKey(), fromTab = activeTab;
   viewTeamId = null;
   viewGameId = null;
+  viewCompare = null;
+  viewUnder = [];
   viewRuleId = null; // a section link not drawn yet is dropped, never kept for a later visit
   viewHelpId = null; // and so is a Help item's
   viewTradeQueue = false; // a tab tapped closes the Trade Queue drawer (from a page over it: the drawer covers the bar)
@@ -6750,7 +8140,7 @@ function fxClose(fromKey, update) {
 function fxHistory(fromKey, update) {
   const toKey = currentViewKey();
   if (fromKey === toKey || !fxCanTransition()) { update(); return null; }
-  const isPage = (k) => /^(team|game)-/.test(k);
+  const isPage = (k) => /^(team|game|compare)(-|$)/.test(k);
   const rec = fxLastOpen;
   if (isPage(fromKey)) return fxClose(fromKey, update);
   if (isPage(toKey)) {

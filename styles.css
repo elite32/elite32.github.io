@@ -606,6 +606,9 @@ a.card:active { background: var(--surface-2); }
 .leader-row .name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .leader-row .sub { color: var(--text-faint); font-size: 11px; }
 .leader-row .val { margin-left: auto; font-weight: 700; font-variant-numeric: tabular-nums; }
+/* The record book's second record in a card: a season's, then a single game's. */
+.leader-second { border-top: 1px solid var(--edge); }
+.log-meta.leaders-note { margin: 0 2px 10px; line-height: 1.5; }
 
 /* ---------- News ---------- */
 .post { padding: 13px 14px; }
@@ -1335,6 +1338,20 @@ button.do-row:hover { background: var(--surface-2); }
 .share-bar-fill { height: 100%; background: var(--red); border-radius: 3px; }
 .id-note { margin-top: 8px; }
 
+/* ---------- Salary cap (team page, Teams tab, trade builder) ---------- */
+.cap-card { padding: 14px; }
+.cap-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.cap-row-sub { flex: none; margin-top: 0; }
+.cap-row-val { margin-left: auto; flex: none; font-family: "Archivo", sans-serif; font-weight: 800; font-size: 14px; font-variant-numeric: tabular-nums; }
+/* A phone: "$23.4M over" on two lines, so the team's own line keeps to one. */
+@media (max-width: 480px) { .rank-row .cap-row-val { max-width: 68px; text-align: right; } }
+.cap-more { width: 100%; background: none; border: 0; padding: 6px 0; font-family: inherit; cursor: pointer; }
+.cap-over { color: var(--down); }
+.trade-cap { margin: 0 2px 8px; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.trade-cap strong { color: var(--text); }
+.trade-cap strong.cap-over, .trade-cap-warn { color: var(--down); }
+.trade-cap-warn { font-size: 12.5px; font-weight: 700; margin-bottom: 8px; }
+
 /* ---------- Player card (tap any player anywhere) ---------- */
 .row-tappable { cursor: pointer; }
 .pcard-ov {
@@ -1381,6 +1398,20 @@ button.do-row:hover { background: var(--surface-2); }
 .pcard-stat { font-size: 13px; padding: 3px 0; }
 .pcard-stat strong { font-family: "Archivo", sans-serif; font-stretch: 85%; text-transform: uppercase; font-size: 11px; letter-spacing: .06em; margin-right: 4px; }
 .pcard-stat-empty { font-size: 12.5px; color: var(--text-faint); }
+.career-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+.career-table th {
+  padding: 5px 4px; text-align: left; white-space: nowrap;
+  font-family: "Archivo", sans-serif; font-weight: 800; font-size: 10px;
+  letter-spacing: .06em; text-transform: uppercase; color: var(--text-faint);
+  border-bottom: 1px solid var(--edge);
+}
+.career-table td { padding: 5px 4px; white-space: nowrap; }
+.career-table th:first-child, .career-table td:first-child { width: 27%; padding-left: 0; }
+.career-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.career-table th:last-child, .career-table td:last-child { padding-right: 0; }
+.career-total td { font-weight: 800; border-top: 1px solid var(--edge); }
+.career-post td { color: var(--text-dim); }
+.career-note { margin-top: 6px; }
 .pcard-ratings { display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 6px; margin-top: 8px; }
 .pcard-rat { background: var(--surface-2); border: 1px solid var(--edge); border-radius: 6px; text-align: center; padding: 6px 2px 5px; }
 .pcard-rat-val { font-family: "Archivo", sans-serif; font-weight: 900; font-size: 15px; font-variant-numeric: tabular-nums; }
@@ -1388,7 +1419,7 @@ button.do-row:hover { background: var(--surface-2); }
 .pcard-rat-val.low { color: #9aa1a9; font-weight: 700; }
 .pcard-rat-key { font-size: 9px; letter-spacing: .08em; color: var(--text-faint); margin-top: 1px; }
 .pcard-rat-toggle { display: inline-block; background: none; border: 0; cursor: pointer; padding: 0; margin-top: 8px; }
-.pcard-teambtn { width: 100%; margin-top: 16px; }
+.pcard-teambtn, .pcard-compare { width: 100%; margin-top: 16px; }
 
 /* ---------- Matchup strategy breakdown ---------- */
 .tape-section-label {
@@ -1457,6 +1488,7 @@ button.do-row:hover { background: var(--surface-2); }
 .log-meta.log-stale { color: var(--text-dim); margin: 0 2px 8px; }
 /* Two filters side by side even on a 375px phone. */
 .log-controls .team-select { flex: 1 1 140px; min-width: 0; }
+@media (min-width: 700px) { .leaders-controls .team-select { max-width: 320px; } }
 .log-summary { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); margin: 10px 0 12px; }
 .log-summary .team-chip { padding: 7px 4px; }
 .log-summary .team-chip-val { font-size: 17px; }
@@ -2106,3 +2138,128 @@ body.tq-locked { overflow: hidden; }
   .help-a { padding: 0 22px 18px; }
   .help-body { font-size: 15px; }
 }
+
+/* ---------- Playoff what-if (the Standings tab's second view) ----------
+   Phones: the games to pick, then the picture under them, with the seeds riding along at
+   the foot of the screen while the games are up. From 900px the two sit side by side. */
+.wi-intro { margin: 2px 2px 12px; font-size: 13px; line-height: 1.45; color: var(--text-dim); }
+.wi-intro + .game-notice { margin-bottom: 12px; }
+.wi-bar { display: flex; align-items: center; gap: 6px; margin: 0 2px 10px; }
+.wi-count { margin-right: auto; font-size: 12px; font-weight: 700; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.wi-bar .rule-copy { padding: 7px 12px; }
+.wi-bar .rule-copy:disabled { color: var(--text-faint); background: none; cursor: default; }
+.wi-game {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 6px;
+  padding: 6px 8px; border-bottom: 1px solid var(--edge);
+}
+.wi-game:last-child { border-bottom: 0; }
+.wi-at { font-size: 11px; color: var(--text-faint); }
+.wi-side {
+  display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 44px; padding: 6px 9px;
+  background: var(--surface); border: 1px solid var(--edge); border-radius: 8px;
+  color: var(--text); font-family: inherit; text-align: left; cursor: pointer;
+}
+/* Clear of the seeds strip (and the masthead) when the keyboard gets to it. */
+.wi-side { scroll-margin: 80px 0 110px; }
+.wi-side:focus-visible, .wi-strip:focus-visible, .cmp-open:focus-visible, .cmp-who:focus-visible { outline: 2px solid var(--red-bright); outline-offset: 2px; }
+.wi-side.picked { border-color: var(--red); background: rgba(208,10,16,.06); box-shadow: inset 0 0 0 1px var(--red); }
+.wi-side.passed .wi-logo, .wi-side.passed .wi-nick { opacity: .5; }
+.wi-logo { width: 22px; height: 22px; flex: none; }
+.wi-nick {
+  min-width: 0; font-family: "Archivo", sans-serif; font-weight: 700; font-stretch: 85%; font-size: 13.5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.wi-side .wi-rec { flex: none; margin-left: auto; font-size: 11px; color: var(--text-faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* The pick itself, in more than color: a check where the record was. */
+.wi-side.picked .wi-rec { font-size: 0; }
+.wi-side.picked .wi-rec::after { content: "✓"; font-size: 14px; font-weight: 900; color: var(--red); }
+/* A phone, or two columns on a small screen: the record under the name, so "Commanders" and a 10-3-1 both fit. */
+@media (max-width: 480px), (min-width: 900px) and (max-width: 1060px) {
+  .wi-side { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 7px; }
+  .wi-side .wi-logo { grid-row: span 2; }
+  .wi-side .wi-nick { line-height: 1.2; }
+  .wi-side .wi-rec { margin-left: 0; line-height: 15px; }
+  .wi-side.picked { grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 5px; }
+  .wi-side.picked .wi-nick, .wi-side.picked .wi-rec { grid-row: span 2; }
+}
+
+.wi-strip {
+  position: sticky; bottom: calc(env(safe-area-inset-bottom) + 8px); z-index: 5;
+  display: block; width: 100%; margin-top: 12px; padding: 7px 10px;
+  background: var(--surface-2); border: 1px solid var(--edge); border-radius: var(--radius);
+  box-shadow: 0 6px 22px rgba(16,21,27,.14); cursor: pointer; font-family: inherit; color: var(--text);
+}
+.wi-strip-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 0; }
+.wi-strip-conf { width: 34px; text-align: left; font-family: "Archivo", sans-serif; font-weight: 900; font-size: 11px; color: var(--text-dim); }
+.wi-strip-team { position: relative; display: flex; padding: 2px; border: 1px solid transparent; border-radius: 7px; }
+.wi-strip-team.in { border-color: var(--up); background: rgba(18,138,77,.12); }
+.wi-strip-team.in::after {
+  content: "+"; position: absolute; top: -6px; right: -5px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--up); color: #fff; font-size: 10px; font-weight: 900; line-height: 12px; text-align: center;
+}
+.wi-strip-team.guess { border: 1px dashed var(--text-faint); }
+.wi-strip-team.guess::after {
+  content: "?"; position: absolute; top: -6px; right: -5px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--text-dim); color: var(--surface); font-size: 9px; font-weight: 900; line-height: 12px; text-align: center;
+}
+
+.wi-picture { display: grid; gap: 12px; margin-top: 16px; scroll-margin-top: 76px; }
+.wi-conf { padding: 10px 0 8px; }
+.wi-conf-name { padding: 0 12px 2px; font-family: "Archivo", sans-serif; font-weight: 900; font-size: 17px; }
+.wi-conf-sub { margin-left: 7px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 400; font-size: 11px; color: var(--text-faint); }
+.wi-group {
+  padding: 9px 12px 3px; font-size: 9.5px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; color: var(--text-faint);
+}
+.wi-seed { display: flex; align-items: center; gap: 9px; padding: 6px 12px; }
+.wi-num { width: 15px; text-align: center; font-family: "Archivo", sans-serif; font-weight: 900; font-size: 14px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.wi-seed .wi-rec { margin-left: auto; font-family: "Archivo", sans-serif; font-weight: 800; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.wi-move { flex: none; font-size: 11px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.wi-move.up { color: var(--up); }
+.wi-move.down { color: var(--down); }
+.wi-move.in { padding: 1px 7px; border-radius: 999px; color: #fff; background: var(--up); text-transform: uppercase; font-size: 10px; }
+.wi-guess { flex: none; padding: 1px 6px; border: 1px dashed var(--text-faint); border-radius: 999px; font-size: 10px; font-weight: 700; color: var(--text-dim); }
+.wi-line { padding: 5px 12px 0; font-size: 12px; line-height: 1.4; color: var(--text-dim); }
+.wi-who { white-space: nowrap; }
+.wi-line strong { color: var(--text); }
+.wi-line.out strong { color: var(--down); }
+.wi-round { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 5px; padding: 4px 12px; }
+.wi-round-side { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.wi-round .wi-nick { font-size: 12.5px; }
+.wi-round-num { font-family: "Archivo", sans-serif; font-weight: 900; font-size: 12px; color: var(--text-dim); }
+@media (min-width: 900px) {
+  .wi-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); gap: 20px; align-items: start; }
+  .wi-strip { display: none; }
+  .wi-picture { grid-template-columns: 1fr 1fr; margin-top: 0; position: sticky; top: 130px; }
+}
+
+/* ---------- Compare (two players or two teams, side by side) ----------
+   The game page's tale of the tape, with two faces over it. The better number carries a
+   small arrow as well as the weight and the color. */
+.cmp { max-width: 640px; margin: 0 auto; }
+.cmp .section-head { margin-top: 4px; }
+.cmp-card { padding: 14px 14px 12px; }
+.cmp-heads { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--edge); }
+.cmp-heads:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
+.cmp-head { display: flex; flex-direction: column; align-items: center; gap: 8px; min-width: 0; text-align: center; }
+.cmp-who { display: flex; flex-direction: column; align-items: center; gap: 4px; max-width: 100%; background: none; border: 0; padding: 0; border-radius: 8px; color: var(--text); font-family: inherit; cursor: pointer; }
+.avatar.cmp-face { width: 64px; height: 64px; font-size: 18px; border-width: 2.5px; }
+.cmp-logo { width: 64px; height: 64px; }
+.cmp-name { font-family: "Archivo", sans-serif; font-weight: 900; font-stretch: 85%; font-size: 16px; line-height: 1.15; overflow-wrap: anywhere; }
+.cmp-sub { font-size: 12px; color: var(--text-dim); }
+.cmp-seat {
+  display: flex; align-items: center; justify-content: center; width: 64px; height: 64px; border-radius: 50%;
+  border: 2px dashed var(--edge); font-family: "Archivo", sans-serif; font-weight: 900; font-size: 22px; color: var(--text-faint);
+}
+/* On the inside of the number, pointing out at it. */
+.cmp .tape-val.better::after { content: ""; display: inline-block; margin-left: 7px; border: 5px solid transparent; border-left-width: 0; border-right: 6px solid currentColor; }
+.cmp .tape-val.right.better::after { display: none; }
+.cmp .tape-val.right.better::before { content: ""; display: inline-block; margin-right: 7px; border: 5px solid transparent; border-right-width: 0; border-left: 6px solid currentColor; }
+.cmp-picker { margin-top: 12px; }
+.cmp-list { max-height: 420px; }
+.cmp > .team-select { margin-top: 12px; }
+.cmp-open {
+  flex: none; padding: 9px 13px; background: var(--surface); border: 1px solid var(--edge); border-radius: 8px;
+  color: var(--text-dim); font-family: "Archivo", sans-serif; font-weight: 800; font-size: 12px; cursor: pointer;
+}
+.cmp-open:hover { background: var(--surface-2); }
+.team-chips + .cmp-open { margin-top: 6px; }
